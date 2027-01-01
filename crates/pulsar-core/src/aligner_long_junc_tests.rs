@@ -479,3 +479,36 @@ fn mismatches_do_not_support_an_unannotated_end_exon() {
         assert_eq!(got, dropped);
     }
 }
+
+#[test]
+fn skipped_annotated_exon_is_put_back_only_if_the_read_has_it() {
+    let g = synth_ref(0x0A07_0003, 5_000);
+    let st = SpliceStrand::Forward;
+    let chr = IndexedChrom {
+        ref_seq: g.clone(),
+        annotated_donors: vec![(1_200, 2_000, st), (2_040, 3_000, st)],
+        annotated_acceptors: vec![(2_000, 1_200, st), (3_000, 2_040, st)],
+        ..IndexedChrom::default()
+    };
+    // The 40 bases of the middle exon were aligned to 20 intron bases on either side.
+    let run = |read: &[u8]| {
+        let mut aln = LongReadAlignment {
+            spans: vec![
+                AlignedSpan::new(1_000, 1_220, 220),
+                AlignedSpan::new(2_980, 3_200, 220),
+            ],
+            junctions: vec![CandidateJunction::new(1_220, 2_980, 220, 220, st)],
+            q_end: 440,
+            ..Default::default()
+        };
+        populate_long_alignment_cigar(&chr.ref_seq, read, &mut aln);
+        snap_junctions_to_annotation(&chr, read, &mut aln);
+        let introns = aln.junctions.iter().map(|j| (j.donor_pos, j.acceptor_pos));
+        introns.collect::<Vec<_>>()
+    };
+    let with_exon = [&g[1_000..1_200], &g[2_000..2_040], &g[3_000..3_200]].concat();
+    assert_eq!(run(&with_exon), [(1_200, 2_000), (2_040, 3_000)]);
+    // A read that matches the intron bases keeps its novel junction.
+    let novel = [&g[1_000..1_220], &g[2_980..3_200]].concat();
+    assert_eq!(run(&novel), [(1_220, 2_980)]);
+}

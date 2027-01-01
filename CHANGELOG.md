@@ -21,6 +21,7 @@ All notable releases of `pulsar` are summarized here. For detailed output-changi
 - **Long-read speed, same output:** read bases are packed with a lookup table and stored next to the alignment, and spill files and indel events are handled in parallel. Wall time on full HG002, on top of the changes above: `-22.9%` for Kinnex and `-18.5%` for ONT direct RNA (mean of 2 runs). With a small genome and reads of 30 kb or more, peak memory rises by 10-25%.
 - **Long-read SNV calls (OUTPUT-CHANGING):** more SNVs at low depth with `hifi`, homozygous sites with a few deviating reads are no longer missing, and `--call-preset sensitive` no longer passes RNA-editing sites because of weak links. SNV F1 at `DP >= 4`, default preset: HG002 Kinnex 0.752 → 0.759, HG001 Iso-Seq 0.735 → 0.743, HG005 MAS-seq 0.742 → 0.751, HG004 ONT dRNA 0.544 → 0.550. See [`docs/intended-divergences.md`](docs/intended-divergences.md#unreleased).
 - **`hifi` settings:** `phasing.min_hom_depth = 8` is no longer silently read as 5. The default of 5 is now part of the written configuration, which changes its checksum.
+- **Long-read junctions (OUTPUT-CHANGING):** a novel `GT-AG` junction that its only read matches exactly is no longer moved to a known site, skipped annotated exons are put back, and an exact gene copy wins over a diverged annotated one. False junctions on simulated reads fall by 6-10% (HiFi), 12-18% (ONT cDNA) and 12-18% (ONT direct RNA). See [`docs/intended-divergences.md`](docs/intended-divergences.md#unreleased).
 
 ## [0.29.0] — 2026-12-31
 

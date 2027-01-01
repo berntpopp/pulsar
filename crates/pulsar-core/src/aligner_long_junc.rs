@@ -278,6 +278,7 @@ pub(crate) fn snap_junctions_to_annotation(
         return false;
     }
     let mut changed = replace_diverged_internal_exons(chr, oriented, aln);
+    changed |= insert_skipped_annotated_exons(chr, oriented, aln);
     let flank_dels = intron_flank_deletions(&aln.cigar);
     if flank_dels.len() != aln.junctions.len() {
         return changed;
@@ -351,6 +352,81 @@ fn replace_diverged_internal_exons(
         }
     }
     changed
+}
+
+/// How far an exon end can run into the intron over the bases of a skipped exon.
+const SKIP_REACH: u32 = 200;
+/// Annotated exons tried per unannotated junction, best-fitting length first.
+const MAX_SKIP_TRIALS: usize = 4;
+
+/// Put back an annotated exon whose read bases were aligned to the intron next to its neighbours, if
+/// its two annotated introns align the read better than the unannotated one.
+fn insert_skipped_annotated_exons(
+    chr: &IndexedChrom,
+    oriented: &[u8],
+    aln: &mut LongReadAlignment,
+) -> bool {
+    let mut changed = false;
+    let mut k = 0;
+    while k + 1 < aln.spans.len() && aln.spans.len() == aln.junctions.len() + 1 {
+        if !is_annotated_intron(chr, aln.spans[k].end, aln.spans[k + 1].start)
+            && let Some(best) = best_exon_insertion(chr, oriented, aln, k)
+        {
+            *aln = best;
+            changed = true;
+        }
+        k += 1;
+    }
+    changed
+}
+
+fn sites_near(sites: &[(u32, u32, SpliceStrand)], pos: u32) -> &[(u32, u32, SpliceStrand)] {
+    let lo = sites.partition_point(|x| x.0 < pos.saturating_sub(SKIP_REACH));
+    let hi = sites.partition_point(|x| x.0 <= pos.saturating_add(SKIP_REACH));
+    &sites[lo..hi]
+}
+
+fn best_exon_insertion(
+    chr: &IndexedChrom,
+    oriented: &[u8],
+    aln: &LongReadAlignment,
+    k: usize,
+) -> Option<LongReadAlignment> {
+    let (d0, a0) = (aln.spans[k].end, aln.spans[k + 1].start);
+    let (s0, e1) = (aln.spans[k].start, aln.spans[k + 1].end);
+    let lasts = sites_near(&chr.annotated_acceptors, a0);
+    let mut exons = Vec::new();
+    for &(d1, a1, st1) in sites_near(&chr.annotated_donors, d0) {
+        for &(a2, d2, st2) in lasts {
+            if d1 <= s0 || a2 >= e1 || d2 <= a1 || d2 >= a2 || st1 != st2 {
+                continue;
+            }
+            // Read bases that move from the two exon ends to the exon.
+            let freed = (i64::from(d0) - i64::from(d1)) + (i64::from(a2) - i64::from(a0));
+            let err = freed.abs_diff(i64::from(d2 - a1));
+            if err <= 16 + (u64::from(d2 - a1) >> 2) {
+                exons.push((err, d1, (a1, d2), a2, st1));
+            }
+        }
+    }
+    exons.sort_unstable_by_key(|x| (x.0, x.1, x.2, x.3));
+    let mut best: Option<LongReadAlignment> = None;
+    for &(_, d1, (a1, d2), a2, st) in exons.iter().take(MAX_SKIP_TRIALS) {
+        let mut trial = aln.clone();
+        resize_span(&mut trial.spans[k], s0, d1);
+        resize_span(&mut trial.spans[k + 1], a2, e1);
+        let bp = u16::try_from(d2 - a1).unwrap_or(u16::MAX);
+        trial.spans.insert(k + 1, AlignedSpan::new(a1, d2, bp));
+        trial.junctions[k] = CandidateJunction::new(d1, a1, 0, 0, st);
+        trial
+            .junctions
+            .insert(k + 1, CandidateJunction::new(d2, a2, 0, 0, st));
+        populate_long_alignment_cigar(&chr.ref_seq, oriented, &mut trial);
+        if trial.dp_score > best.as_ref().map_or(aln.dp_score, |b| b.dp_score) {
+            best = Some(trial);
+        }
+    }
+    best
 }
 
 fn best_annotated_internal_replacement(
