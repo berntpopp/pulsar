@@ -16,7 +16,7 @@ fn long_sam_is_published_only_when_complete() -> io::Result<()> {
     let (sha, bytes) = write_long_sam_file(
         &out,
         &[],
-        (&FlatSeqStore::new(), &mut spill),
+        (&SpilledReads::new(None), &mut spill),
         (&[], &BTreeMap::new()),
         (&PulsarConfig::default(), None),
     )?;

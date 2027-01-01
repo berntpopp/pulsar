@@ -305,7 +305,10 @@ The top-level keys are `preset`, `call_preset`, `seed`, and `threads`. Unknown k
   existing file unchanged. A second run with the same output stops with an error.
 - **Temporary files:** Sorting keeps at most 1 million read pairs in memory and puts the rest on disk, about 0.8 GB per
   million 2×150 bp pairs. By default this is next to the output. Use `--tmp-dir <dir>` to choose another existing, writable
-  directory. pulsar never uses `$TMPDIR` by itself.
+  directory. pulsar never uses `$TMPDIR` by itself. Long-read runs with SAM, BAM or fusion output, and `ont-drna` runs
+  with phasing, also put the packed reads there, 0.5 byte per base (3.1-3.3 GB for the full HG002 sets). This lowers the
+  peak memory. A `--tmp-dir` in RAM (`/dev/shm`, or `/tmp` on some systems) cancels the saving. With `/dev/stdout` as the
+  output, the default is the system temporary directory, which can be in RAM too.
 - **Permissions:** A replaced file keeps its permissions and group, but not its access control lists. The output directory
   must be writable.
 - **Containers:** If the output is a single bind-mounted file, pulsar copies the finished `.partial` file into it. This

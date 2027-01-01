@@ -16,6 +16,7 @@ mod cmd_outrider;
 mod cmd_splice_screen;
 mod cohort_out;
 mod provenance;
+mod spilled_reads;
 
 use pulsar_core::config::PulsarConfig;
 use pulsar_eval::h9_cohort::{H9LargeCohortReport, run_h9_large_cohort_validation};
