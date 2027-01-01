@@ -88,7 +88,7 @@ All of these are optional and are written in the same run. Without any output op
 | `--out-sj <tab>` | Short | Junctions in the format of STAR's `SJ.out.tab` |
 | `--out-star-counts <tab>` | Short | [Gene counts in the format of STAR's `ReadsPerGene.out.tab`](#files-in-stars-formats) |
 | `--out-star-log <file>` | Short | [Summary in the format of STAR's `Log.final.out`](#files-in-stars-formats) |
-| `--mapq-unique <n>` | Short | `MAPQ` of uniquely mapped reads in SAM and BAM, 4 to 255. Use `255` for tools that expect STAR's value. Default: up to 60, by edit distance |
+| `--mapq-unique <n>` | Short | `MAPQ` of uniquely mapped reads in SAM and BAM, 4 to 255. Use `255` only for [tools that expect STAR's value](#files-in-stars-formats). Default: up to 60, by edit distance |
 | `--out-ir <tsv>` | Short | Intron retention |
 | `--out-dog <tsv>` | Short | Readthrough downstream of genes |
 | `--out-vcf <vcf>` | Short, long | SNVs and indels of 1 to 15 bp; with `--long`, the same as `--out-phased-vcf` |
@@ -182,7 +182,12 @@ pulsar align ... -o s1.bam --mapq-unique 255 \
   the gene's strand (`--library-strand forward`), and read 2 on the gene's strand (`reverse`). One run fills all three. A
   fragment counts if it has one locus and overlaps exons of exactly one gene; the four `N_` rows hold all others. The
   options under [Gene counts](#gene-counts) do not change this table.
-- **`--out-star-log`** has no time stamps and no section for chimeric reads. All unmapped reads are listed as `other`.
+- **`--out-star-log`** has no time stamps and no section for chimeric reads. All unmapped reads are listed as `other`. Its
+  first line names pulsar. **Do not compare its mapping rates with those of STAR**, also not in a MultiQC report: pulsar
+  counts pairs as mapped that STAR rejects.
+- **`--mapq-unique`** replaces the `MAPQ` of every record with `NH:i:1`, so the lower values of reads with many mismatches
+  are lost. In the SAM specification, 255 means "not available", and tools may skip such reads. It changes only SAM and BAM
+  files: variant calling, counts and all other outputs of the run stay the same.
 
 [Compatibility](compatibility.md) lists what was tested, and how the numbers differ from those of STAR.
 

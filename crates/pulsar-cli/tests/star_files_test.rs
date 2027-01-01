@@ -38,7 +38,7 @@ fn align(tag: &str, gtf: &Path, args: &[&str], outs: &[&str]) -> io::Result<Vec<
 }
 
 /// All 12 genes in STAR's order, all three strand columns and the four `N_` rows. The log lacks
-/// only STAR's time stamps and its chimeric section.
+/// only STAR's time stamps and its chimeric section, and starts with a line that names pulsar.
 #[test]
 fn star_files_equal_the_output_of_star() -> io::Result<()> {
     let star_log = fs::read_to_string(fixture("Log.final.out"))?;
@@ -56,7 +56,9 @@ fn star_files_equal_the_output_of_star() -> io::Result<()> {
             &files,
         )?;
         assert_eq!(got[0], fs::read_to_string(fixture(files[0]))?);
-        assert_eq!(got[1], star_log.trim_end_matches(' '));
+        let (by, log) = got[1].split_once('\n').expect("lines");
+        assert!(by.contains("Written by |\tpulsar, not STAR"), "{by}");
+        assert_eq!(log, star_log.trim_end_matches(' '));
     }
     Ok(())
 }

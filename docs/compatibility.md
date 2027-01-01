@@ -7,8 +7,8 @@ look for. **The formats are STAR's; the numbers come from pulsar's own alignment
 samples from both aligners in one cohort. For the options, see the
 [command-line guide](cli-guide.md#files-in-stars-formats).
 
-pulsar does not write chimeric records, so fusion callers for STAR do not work. See
-[using the output with other tools](cli-guide.md#using-the-output-with-other-tools).
+pulsar does not write chimeric records, so fusion callers for STAR do not work: Arriba 2.5.1 reports 0 fusions without an
+error. Use [`--out-fusions`](cli-guide.md#fusions) instead.
 
 ## What was tested
 
@@ -27,7 +27,7 @@ The unreleased version after v0.29.0 and STAR 2.7.11b, on the same reads with GR
 | `samtools view -q 255` | 1.21 | `--mapq-unique 255` | Keeps exactly the records with `NH:i:1`; without the option, none |
 
 A small data set is stored with its STAR output (`fixtures/star`). On its 96 simple read pairs, the gene table is
-byte-identical to that of STAR, and so is every line of the summary that pulsar writes. This is checked on every change.
+byte-identical to that of STAR, and so is every line of the summary except the first, which names pulsar. This is checked on every change.
 
 ## How close the gene counts are
 
@@ -55,8 +55,13 @@ The rows at the top of the table, pulsar / STAR:
 
 ## Known differences
 
-- **Different mapping rates:** pulsar also reports a pair if only one mate aligns, so it had fewer unmapped pairs than STAR in
-  all five samples. With single-end reads it had more (34,607 and 30,495). Do not compare the rates of the two tools.
+- **Different mapping rates:** pulsar also counts a pair as mapped if only one mate aligns, if the mates do not fit together
+  (for example, on two chromosomes), or if less of the pair aligns than STAR accepts. So it had fewer unmapped pairs than
+  STAR in all five samples. Of the 64,521 pairs of HG002 that STAR leaves unmapped, pulsar aligns 14,838 as proper pairs,
+  18,477 with mates that do not fit together, and 15,935 with one mate. With single-end reads it had more unmapped reads
+  than STAR (34,607 and 30,495). Do not compare the rates of the two tools.
+- **Mates that do not fit together:** only the mate with the better alignment is counted, in both files. HG002 has 19,842
+  such pairs (2%).
 - **No reason for unmapped reads:** pulsar lists all of them as `other`. `too many mismatches`, `too short` and
   `too many loci` are always 0.
 - **Missing lines in `Log.final.out`:** the three time stamps and the mapping speed, so that equal runs give equal files, and

@@ -212,6 +212,11 @@ impl StarTally {
         let n = |n: u64| n.to_string();
         let splices = self.splices;
         let rows = [
+            // MultiQC shows these rates next to those of STAR; the file must say whose they are.
+            (
+                "Written by",
+                "pulsar, not STAR: rates are not comparable".to_owned(),
+            ),
             ("Number of input reads", n(self.fragments)),
             (
                 "Average input read length",
