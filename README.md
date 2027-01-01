@@ -72,6 +72,8 @@ Long-read simulated scores (no comparator): splice-junction F1 `0.818` (ONT dire
 
 **Prebuilt binaries.** The [Releases](https://github.com/berntpopp/pulsar/releases) page has Linux builds for
 x86-64 (`generic`, `avx2`, `avx512`) and aarch64. If you are unsure which x86-64 build to use, take `generic`.
+Releases after v0.29.0 need glibc 2.28 or newer (RHEL/Rocky 8, Debian 10, Ubuntu 20.04). v0.29.0 needs glibc 2.39
+on aarch64 and 2.34 on x86-64, where it prints a harmless `weak version` notice below 2.39.
 
 **From source.** Requires Rust 1.99.1, which [rustup](https://rustup.rs/) installs from `rust-toolchain.toml`.
 

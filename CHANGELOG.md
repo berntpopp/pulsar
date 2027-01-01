@@ -2,6 +2,10 @@
 
 All notable releases of `pulsar` are summarized here. For detailed output-changing diffs and biological rationale, see [`docs/intended-divergences.md`](docs/intended-divergences.md).
 
+## [Unreleased]
+
+- **Release binaries** now need only glibc 2.28 (RHEL/Rocky 8, Debian 10, Ubuntu 20.04) instead of 2.34 (x86-64) or 2.39 (aarch64), and no longer print `weak version GLIBC_2.39 not found` on older systems. On Intel Skylake to Cascade Lake, the `generic` build uses `4-6%` less CPU than in v0.29.0 (`1M` Illumina pairs, `500k` Kinnex and ONT direct RNA reads; same output).
+
 ## [0.29.0] — 2026-12-31
 
 - **Speed and memory** ([`results/v029_audit.md`](results/v029_audit.md)): user CPU on HG002 data `-11%` (Illumina, 107M pairs), `-17%` (Kinnex, 5M reads) and `-2%` (ONT direct RNA, 7M reads), all fixes below included. The GRCh38 index build needs 8.3 GB instead of 12.0 GB. The AVX2 genome scan is now chosen at run time, so default builds use it.

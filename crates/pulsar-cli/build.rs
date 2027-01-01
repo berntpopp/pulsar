@@ -31,7 +31,10 @@ fn main() {
         ],
     )
     .is_some_and(|s| !s.is_empty());
-    let rustc_ver = run_cmd("rustc", &["--version"]).unwrap_or_else(|| "unknown".to_owned());
+    let rustc_ver = std::env::var("RUSTC") // set by Cargo; `rustc` may not be on PATH
+        .ok()
+        .and_then(|rustc| run_cmd(&rustc, &["--version"]))
+        .unwrap_or_else(|| "unknown".to_owned());
     let rustflags = std::env::var("CARGO_ENCODED_RUSTFLAGS")
         .or_else(|_| std::env::var("RUSTFLAGS"))
         .unwrap_or_default()

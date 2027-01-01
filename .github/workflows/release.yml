@@ -39,22 +39,27 @@ jobs:
   build:
     name: Build (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
+    env:
+      # Link against glibc 2.28 (RHEL/Rocky 8), not the runner's: a binary needs the glibc it was linked with.
+      IMAGE_X86_64: quay.io/pypa/manylinux_2_28_x86_64@sha256:25f75f7332e4b98ba5076ee23a4214d7e4234a558dd926fc547dac0b6f7400be # 2026.12.31-1
+      IMAGE_AARCH64: quay.io/pypa/manylinux_2_28_aarch64@sha256:457de0f08c04a2e0ad0949feb63463c9793f112da2c169fdb8d224c9b5ea7627 # 2026.12.31-1
     strategy:
       fail-fast: false
       matrix:
         include:
+          # branches-within-32B: Intel Skylake to Cascade Lake run jumps across 32-byte borders slowly; 4-6 % CPU.
           - label: linux-x86_64-generic
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            rustflags: "-C target-feature=+sse4.2"
+            rustflags: "-C target-feature=+sse4.2 -C llvm-args=-x86-branches-within-32B-boundaries"
           - label: linux-x86_64-avx2
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            rustflags: "-C target-cpu=x86-64-v3"
+            rustflags: "-C target-cpu=x86-64-v3 -C llvm-args=-x86-branches-within-32B-boundaries"
           - label: linux-x86_64-avx512
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            rustflags: "-C target-cpu=x86-64-v4"
+            rustflags: "-C target-cpu=x86-64-v4 -C llvm-args=-x86-branches-within-32B-boundaries"
           - label: linux-aarch64-generic
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
@@ -66,11 +71,25 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: "1.99.1"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build release binary
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ${{ matrix.rustflags }}
-        run: cargo build --release --locked --target ${{ matrix.target }} -p pulsar-cli
+          TARGET: ${{ matrix.target }}
+        run: |
+          [[ "$TARGET" == x86_64-* ]] && image="$IMAGE_X86_64" || image="$IMAGE_AARCH64"
+          rust="$(rustc --print sysroot)"
+          docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" -v "$rust:$rust:ro" \
+            -e CARGO_HOME="$PWD/target/cargo-home" -e RUSTC="$rust/bin/rustc" \
+            -e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS \
+            "$image" "$rust/bin/cargo" build --release --locked --target "$TARGET" -p pulsar-cli
+      - name: Binary needs no glibc newer than 2.28
+        shell: bash # with pipefail: an unreadable binary must fail here
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          newest="$(readelf -V "target/$TARGET/release/pulsar" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)"
+          echo "newest glibc version needed: $newest"
+          [[ "$(printf '%s\n' "$newest" GLIBC_2.28 | sort -V | tail -1)" == GLIBC_2.28 ]]
       # The gate runs the binary that is packaged below. Only the AVX-512 binary may be left untested,
       # visibly, when the runner's CPU cannot execute it.
       - name: Tier-0 golden gate on this binary
