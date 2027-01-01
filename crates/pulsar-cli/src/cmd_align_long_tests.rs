@@ -27,7 +27,6 @@ fn long_sam_is_published_only_when_complete() -> io::Result<()> {
     fs::remove_file(&out)
 }
 
-/// IO-14: an unmapped read without bases has `*` in both SEQ and QUAL.
 #[test]
 fn spill_batches_come_in_input_order_and_a_truncated_spill_fails() -> io::Result<()> {
     let n = 2 * LONG_SAM_BATCH + 3;
@@ -53,6 +52,7 @@ fn spill_batches_come_in_input_order_and_a_truncated_spill_fails() -> io::Result
     Ok(())
 }
 
+/// IO-14: an unmapped read without bases has `*` in both SEQ and QUAL.
 #[test]
 fn empty_long_read_has_a_placeholder_sequence() -> io::Result<()> {
     let mut out = Vec::new();
