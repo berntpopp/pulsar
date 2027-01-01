@@ -408,6 +408,7 @@ fn a_read_file_given_twice_is_refused() -> io::Result<()> {
     for reads in [
         "align --pair @r1.fq @r1.fq",
         "align --pair @r1.fq @soft.fq",
+        "align --pair @r1.fq @hard.fq",
         "align --pair @r1.fq @r2.fq --fq1 @r1.fq --fq2 @r2.fq",
         "align --single @r1.fq --single @./r1.fq",
         "align --pair @r1.fq @r2.fq --single @r2.fq",

@@ -2,6 +2,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -69,8 +70,8 @@ fn check_unique_reads(opts: &AlignOpts) -> Result<(), String> {
     let mut seen = std::collections::BTreeSet::new();
     let reads = opts.inputs().into_iter();
     for (flag, p) in reads.filter(|(f, _)| ["--pair", "--single", "--long"].contains(f)) {
-        let file = fs::canonicalize(p).ok().filter(|c| c.is_file());
-        if file.is_some_and(|c| !seen.insert(c)) {
+        let file = fs::metadata(p).ok().filter(fs::Metadata::is_file);
+        if file.is_some_and(|m| !seen.insert((m.dev(), m.ino()))) {
             return Err(format!(
                 "{flag} '{}' is given twice; its reads would be counted twice",
                 p.display()
