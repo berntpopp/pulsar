@@ -19,6 +19,7 @@ pub(super) fn collect_seed_hits(
     scratch.v_hits.clear();
     scratch.opp_hits.clear();
     scratch.repeat_capped = false;
+    (scratch.fwd_seeds, scratch.opp_seeds) = (0, 0);
     if scratch.syncmers.is_empty() {
         return;
     }
@@ -47,6 +48,8 @@ pub(super) fn collect_seed_hits(
         }
         #[expect(clippy::cast_possible_truncation, reason = "syncmers.len() < 192")]
         let idx_u16 = sm_idx as u16;
+        let n_opp = scratch.opp_hits.len();
+        let n_all = scratch.raw_hits.len();
         for rec in &scratch.raw_hits {
             let fc = rec.flat_coord();
             if rec.is_revcomp() != sm.is_revcomp {
@@ -55,6 +58,9 @@ pub(super) fn collect_seed_hits(
             }
             push_seed_hit(index, fc, sm.pos, &mut scratch.v_hits, &mut scratch.g_hits);
         }
+        let opp = scratch.opp_hits.len() - n_opp;
+        scratch.opp_seeds += u16::from(opp > 0);
+        scratch.fwd_seeds += u16::from(opp < n_all);
     }
 }
 
@@ -138,6 +144,6 @@ mod tests {
         assert_eq!((n_g, g_top[0].0.diag1, g_top[0].1), (6, 50_000, 2));
         let mut v: Vec<_> = (0..40i32).map(|i| (0, i * 30, 0)).collect();
         v.extend([(7, 120, 10), (7, 120, 50)]);
-        assert_eq!(top_virtual_diagonals(&v).0[0], (7, 120, 120, 10));
+        assert_eq!(top_virtual_diagonals(&v, &[], 100).0[0], (7, 120, 120, 10));
     }
 }

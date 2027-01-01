@@ -62,6 +62,9 @@ reads, and stable identifiers for groups of near-identical genes.
 - **Short overhangs:** One or two bases past a junction are not evidence for either copy, so such reads keep `NH 1`. The
   same applies to 3 to 5 bases that fit two exons by chance (exons that agree in fewer than 12 of their first 16 bases).
   The chosen exon is then a guess, although `MAPQ` is 60.
+- **Many isoforms and short exons:** If a gene has many isoforms with exons of about 35 bp, a read that fits a second copy
+  can still get `MAPQ` 60. In simulated reads, this was the case for 0.7% of the mates of *PMS2* and for 0.3% to 0.4% of
+  those of *SMN1* and *SMN2*.
 - **Gene copies such as *SMN1* and *SMN2*:** Short reads cannot tell identical copies apart. `splice-screen` pools them,
   so a call names the pair of genes, not the affected copy. Exons that differ, such as exon 7, stay separate. If
   `n_split_ambiguous` is close to `n_split`, the counts are pooled. Unsplit reads that fit two loci are not shown

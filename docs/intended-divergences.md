@@ -10,7 +10,7 @@ measured on simulated data unless a human sample (HG001 or HG002) is named. `DP`
 junctions require exact positions.
 
 - [Differences from other tools](#differences-from-other-tools)
-- [v0.29.0](#v0290) · [v0.28.0](#v0280) · [v0.27.0](#v0270) · [v0.26.0](#v0260) · [v0.25.0](#v0250) · [v0.24.1](#v0241) · [v0.24.0](#v0240)
+- [Unreleased](#unreleased) · [v0.29.0](#v0290) · [v0.28.0](#v0280) · [v0.27.0](#v0270) · [v0.26.0](#v0260) · [v0.25.0](#v0250) · [v0.24.1](#v0241) · [v0.24.0](#v0240)
 
 ## Differences from other tools
 
@@ -28,6 +28,20 @@ junctions require exact positions.
 
 - **Affected:** no output. `fixtures/golden/manifest.tsv` gains two rows for a new test, written by the version before the
   speed changes. All other rows are unchanged.
+
+### Short reads: a second gene copy is no longer missed
+
+- **Affected:** `NH` and `MAPQ` of short reads, and all outputs made from them.
+- **Reason:** If one copy of a gene has several isoforms, their windows filled the candidate list, or made that strand look
+  better than the other one. The second copy was not compared, and the read got `MAPQ` 60. Isoforms that put a read on the
+  same bases now count as one candidate, and the other strand is searched if it has as many seeds.
+- **Effect on 2 million simulated pairs** (GRCh38, GENCODE v46; a second seed agreed): reads that fit two places but had
+  `MAPQ` 60 fell from 7,058 to 390 of 63,407 mates. Wrong places with `MAPQ` 60 fell from 1,159 to 655. The largest changes
+  in simulated reads of single genes were in *IKBKG* (23.2% → 0.07% false `MAPQ` 60), *PMS2* (9.3% → 0.7%), *HYDIN*
+  (6.5% → 0.07%) and *NCF1* (2.6% → 0.01%).
+- **Trade-off:** 473 of 3.9 million correct mates with one possible place lost `MAPQ` 60. On
+  full-depth HG002, 0.5% of the records lost it, many in parent genes of processed pseudogenes, and the counts of 1,119
+  genes changed. True SNVs in the GIAB regions changed from 103,337 to 103,302, false ones from 74,994 to 74,774.
 
 ## v0.29.0
 
