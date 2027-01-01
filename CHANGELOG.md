@@ -2,6 +2,10 @@
 
 All notable releases of `pulsar` are summarized here. For detailed output-changing diffs and biological rationale, see [`docs/intended-divergences.md`](docs/intended-divergences.md).
 
+## [Unreleased]
+
+- **Input check:** `align` and `bench` refuse a read file that is given twice. R1 given as R2 left no concordant pair, and a repeated file doubled the counts, both without a message.
+
 ## [0.29.0] — 2026-12-31
 
 - **Speed and memory** ([`results/v029_audit.md`](results/v029_audit.md)): user CPU on HG002 data `-11%` (Illumina, 107M pairs), `-17%` (Kinnex, 5M reads) and `-2%` (ONT direct RNA, 7M reads), all fixes below included. The GRCh38 index build needs 8.3 GB instead of 12.0 GB. The AVX2 genome scan is now chosen at run time, so default builds use it.

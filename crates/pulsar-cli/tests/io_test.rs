@@ -398,6 +398,38 @@ fn outputs_never_replace_an_input_or_each_other() -> io::Result<()> {
     Ok(())
 }
 
+/// A read file given twice used to double the counts, or to pair every read with itself.
+#[test]
+fn a_read_file_given_twice_is_refused() -> io::Result<()> {
+    let t = Tmp::new("twice")?;
+    small_inputs(&t)?;
+    std::os::unix::fs::symlink("r1.fq", t.p("soft.fq"))?;
+    let before = contents(&t)?;
+    for reads in [
+        "align --pair @r1.fq @r1.fq",
+        "align --pair @r1.fq @soft.fq",
+        "align --pair @r1.fq @r2.fq --fq1 @r1.fq --fq2 @r2.fq",
+        "align --single @r1.fq --single @./r1.fq",
+        "align --pair @r1.fq @r2.fq --single @r2.fq",
+        "align --long @r1.fq --long @r1.fq",
+        "bench --single @r1.fq --single @r1.fq",
+    ] {
+        let (code, _, err) = run(&args_in(
+            &t,
+            &format!("{reads} --fasta @ref.fa --out-sam @o.sam"),
+        ))?;
+        assert_eq!(code, Some(1), "{reads}: {err}");
+        assert!(err.contains("is given twice"), "{reads}: {err}");
+        assert!(contents(&t)? == before, "{reads} changed a file");
+    }
+    let (code, _, err) = run(&args_in(
+        &t,
+        "align --fasta @ref.fa --single @r1.fq --single @r2.fq -o @o.sam",
+    ))?;
+    assert_eq!(code, Some(0), "{err}");
+    Ok(())
+}
+
 /// IO-3: the check leaves devices and reruns over old outputs alone (but never overwrites `--config`).
 #[test]
 fn devices_and_reruns_are_not_a_clash() -> io::Result<()> {

@@ -317,6 +317,7 @@ The top-level keys are `preset`, `call_preset`, `seed`, and `threads`. Unknown k
 pulsar refuses:
 
 - an output path that is also an input or another output, also through links
+- a read file given twice, for example as R1 and R2, also through symbolic links; a copy under another name is not noticed
 - a FASTA with empty or repeated contigs, a GTF without exons, or a damaged `.gz` file
 - compressed SAM output (`-o x.sam.gz`)
 - paths that are not valid UTF-8

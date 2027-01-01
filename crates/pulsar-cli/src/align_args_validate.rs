@@ -55,7 +55,24 @@ pub(crate) fn check_run_paths(opts: &AlignOpts, extra: &[Named<'_>]) -> Result<(
     let main = extra.first().map(|e| e.1).or_else(|| opts.sidecar_output());
     let side = main.map(sidecars).unwrap_or_default();
     written.extend(side.iter().map(|p| ("the sidecar", p.as_path())));
+    check_unique_reads(opts)?;
     check_paths(&opts.inputs(), &written)
+}
+
+/// Refuse a read file given twice (R1 as R2, a lane twice): it would be counted twice.
+fn check_unique_reads(opts: &AlignOpts) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let reads = opts.inputs().into_iter();
+    for (flag, p) in reads.filter(|(f, _)| ["--pair", "--single", "--long"].contains(f)) {
+        let file = fs::canonicalize(p).ok().filter(|c| c.is_file());
+        if file.is_some_and(|c| !seen.insert(c)) {
+            return Err(format!(
+                "{flag} '{}' is given twice; its reads would be counted twice",
+                p.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// [`check_paths`] for a cohort command: `<sample>=<table>` inputs, `-o <out>` and `<out><ext>`.
