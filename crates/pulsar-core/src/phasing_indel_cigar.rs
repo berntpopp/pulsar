@@ -521,6 +521,52 @@ mod tests {
         assert_eq!(scan_hifi.hits[0].0.alt_allele, b"G");
     }
 
+    /// The reads of several parallel tasks: nothing lost, doubled or given to another read.
+    #[test]
+    fn chrom_indel_scan_keeps_every_read_in_order_across_tasks() {
+        let ref_seq: Vec<u8> = b"ACGT".repeat(50);
+        let seq = [&ref_seq[..80], &ref_seq[81..]].concat(); // 1-bp deletion at 80
+        let n = 2_500u32; // more than two tasks
+        let end_of = |i: u32| 120 + i % 70;
+        let mut reads = crate::seq_flat::FlatSeqStore::new();
+        let mut alns = Vec::new();
+        for i in 0..n {
+            let end = end_of(i);
+            reads.push(&seq[..end as usize - 1]);
+            let ops = [(80, CIGAR_OP_M), (1, CIGAR_OP_D), (end - 81, CIGAR_OP_M)];
+            alns.push((i % 5 != 0).then(|| LongReadAlignment {
+                end,
+                q_end: end - 1,
+                is_rc: i % 3 == 0,
+                spans: vec![AlignedSpan::new(0, end, 0)],
+                cigar: ops.map(|(len, op)| encode_cigar_op(len, op)).to_vec(),
+                ..LongReadAlignment::default()
+            }));
+        }
+        let chr = IndexedChrom {
+            ref_seq,
+            ..IndexedChrom::default()
+        };
+        let cfg = PhasingConfig {
+            platform: Some(LongReadPlatform::OntCdna),
+            ..PhasingConfig::default()
+        };
+        let r_list: Vec<u32> = (0..n).collect();
+        let scan = scan_chrom_indels(&chr, (&reads, &alns), (2, &r_list), (&cfg, true), 1);
+        let used: Vec<u32> = (0..n).filter(|i| i % 5 != 0).collect();
+        let bounds = |rev: bool, at: &dyn Fn(u32) -> u32| -> Vec<u64> {
+            let kept = used.iter().filter(|&i| !rev || i % 3 == 0);
+            kept.map(|&i| 2 << 32 | u64::from(at(i))).collect()
+        };
+        assert_eq!(scan.starts, bounds(false, &|_| 0));
+        assert_eq!(scan.ends, bounds(false, &end_of));
+        assert_eq!(scan.rev_starts, bounds(true, &|_| 0));
+        assert_eq!(scan.rev_ends, bounds(true, &end_of));
+        assert_eq!(scan.cands.len(), 1);
+        let alt_reads = scan.cands[0].1.iter().map(|r| r.0);
+        assert!(alt_reads.eq(used.iter().map(|&i| i as usize)));
+    }
+
     /// The haplotype of `G>GAC` reads as `T>A` three bases on. More reads show that base than the
     /// indel with clean flanks; on the other haplotype, or with another base, it is an SNV.
     #[test]
