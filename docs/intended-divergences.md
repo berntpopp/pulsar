@@ -35,7 +35,8 @@ junctions require exact positions.
   2 → 0 samples. The planted events stayed. On 500,000 HG002 Kinnex reads, the allele counts of three genes no longer
   include reads of a copy.
 - **Trade-off:** in a single table, the reads of a gene and its copy are no longer added up. Tables of older versions still
-  work, but are pooled per sample: run `align` again for the whole cohort.
+  work, but are pooled per sample. Do not mix them with new ones, which can cause false events (`splice-screen` warns):
+  run `align` again for the whole cohort.
 
 ## v0.29.0
 

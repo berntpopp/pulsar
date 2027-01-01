@@ -23,6 +23,7 @@ type ParsedSample = (
     BTreeMap<PackedJunctionKey, String>,
     Vec<String>,
     Option<String>,
+    bool,
 );
 
 /// Loaded cohort ready for `splice-screen`, carrying deterministic paralog group metadata
@@ -207,7 +208,9 @@ fn load_one_fraser(path: &Path) -> Result<ParsedSample, CliError> {
             CliError::InvalidArgs(m) => CliError::InvalidArgs(format!("{at}: {m}")),
             other => other,
         })?;
-    Ok((rows, groups, local_chroms, proto))
+    let has_groups = (text.lines().next())
+        .is_some_and(|head| head.split('\t').any(|name| name == "paralog_group"));
+    Ok((rows, groups, local_chroms, proto, has_groups))
 }
 
 fn remap_key(key: PackedJunctionKey, remap: &[u8]) -> PackedJunctionKey {
@@ -248,6 +251,19 @@ fn remap_sample_chroms(
     Ok(())
 }
 
+/// Warn if only some tables (`old`) come from a version that pooled gene copies per sample.
+#[expect(clippy::print_stderr, reason = "warning of the CLI command")]
+fn warn_mixed_tables(old: &[&str], total: usize) {
+    if let Some(first) = old.first().filter(|_| old.len() < total) {
+        eprintln!(
+            "pulsar splice-screen: warning: {} of {total} tables have no column 'paralog_group' \
+             (older pulsar version), for example '{first}'. Near-identical genes are counted \
+             differently there, which can look like an event: run align again for these samples",
+            old.len()
+        );
+    }
+}
+
 #[cfg(test)]
 pub(super) fn load_cohort_with_paralog_groups(
     a: &SpliceScreenArgs,
@@ -273,8 +289,12 @@ pub(super) fn load_cohort_with_paralog_groups_and_frac(
     let (mut chroms, mut explicit_groups) = (Vec::new(), BTreeMap::new());
     let mut cohort = Vec::with_capacity(entries.len());
     let mut protos = Vec::with_capacity(entries.len());
+    let mut old = Vec::new();
     for ((name, path), res) in entries.into_iter().zip(parsed) {
-        let (mut rows, local_groups, local_chroms, proto) = res?;
+        let (mut rows, local_groups, local_chroms, proto, has_groups) = res?;
+        if !has_groups {
+            old.push(name);
+        }
         protos.push((name.to_owned(), proto));
         remap_sample_chroms(
             path,
@@ -286,6 +306,7 @@ pub(super) fn load_cohort_with_paralog_groups_and_frac(
         cohort.push(rows);
     }
     check_cohort_protocols(&protos, allow_mixed_protocol, "splice-screen")?;
+    warn_mixed_tables(&old, cohort.len());
     let paralog_groups =
         paralog::group_cohort_paralogs_with_frac(&mut cohort, &explicit_groups, paralog_ambig_frac);
     drop_unsplit_junctions(&mut cohort);
