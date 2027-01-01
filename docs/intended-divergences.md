@@ -10,7 +10,7 @@ measured on simulated data unless a human sample (HG001 or HG002) is named. `DP`
 junctions require exact positions.
 
 - [Differences from other tools](#differences-from-other-tools)
-- [v0.29.0](#v0290) · [v0.28.0](#v0280) · [v0.27.0](#v0270) · [v0.26.0](#v0260) · [v0.25.0](#v0250) · [v0.24.1](#v0241) · [v0.24.0](#v0240)
+- [Unreleased](#unreleased) · [v0.29.0](#v0290) · [v0.28.0](#v0280) · [v0.27.0](#v0270) · [v0.26.0](#v0260) · [v0.25.0](#v0250) · [v0.24.1](#v0241) · [v0.24.0](#v0240)
 
 ## Differences from other tools
 
@@ -21,6 +21,32 @@ junctions require exact positions.
 | `minimap2` | Long-read alignment uses the SNP alleles from `--vcf`, and variants are called and phased in the same run |
 | `FRASER` | `splice-screen` reads the Intron-Jaccard tables from `align` and does not need BAM files. The number of latent factors is chosen with a fixed random seed |
 | `OUTRIDER` | `outrider` tests only genes with a median count of at least 10 and removes samples with very many outliers unless `--panel` is used |
+
+## Unreleased
+
+### Short reads: read ends are no evidence for SNVs
+
+- **Affected:** SNVs, `DP`, `AD`, `GQ` and `PL` in `--out-vcf`, also at `--vcf` sites, and the allele counts of
+  `--ase-from-calls`. Alignments do not change.
+- **Reason:** The first sequenced base is often wrong. On HG002, 14 to 19 of 1,000 first bases differ from the reference,
+  against about 1 inside the read; on HG001, 108 of 1,000 in the first mate. The outermost aligned base at both ends of a
+  read now counts neither for the reference nor for an alternative allele. Where mates overlap, an inner base of the other
+  mate still counts.
+- **Effect** (`PASS` SNVs without `RNA_EDIT`, GIAB truth):
+
+  | Sample | Depth | True | False | F1 |
+  | --- | --- | ---: | ---: | ---: |
+  | HG002, 107 million pairs | `DP >= 4` | 98,293 → 97,620 | 80,079 → 61,595 | 0.483 → 0.503 |
+  | HG002 | `DP >= 15` | 73,018 → 72,923 | 40,728 → 31,382 | 0.742 → 0.778 |
+  | HG001, 40 million pairs, held out | `DP >= 4` | 52,119 → 51,440 | 81,028 → 45,443 | 0.404 → 0.463 |
+  | HG001 | `DP >= 15` | 33,685 → 33,638 | 32,927 → 17,800 | 0.647 → 0.756 |
+
+- **Trade-off:** `DP` and `AD` are slightly lower at most sites. Sites that fall below 8 fragments are lost: 0.7% (HG002)
+  and 1.3% (HG001) of the true SNVs at `DP >= 4`.
+- **Indels** keep their own rule for read ends. At `DP >= 4` on HG002, true indels 10,722 → 10,721 and false ones 28,152 →
+  28,218.
+- **Unchanged:** allele-specific counts with a genotyped `--vcf` still use read ends. This adds no reference bias; see
+  [known limits](known-limits.md#allele-specific-expression).
 
 ## v0.29.0
 

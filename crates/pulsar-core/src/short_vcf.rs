@@ -216,11 +216,13 @@ impl ShortReadVcfAccumulator {
             (tails[0], indels[0].clip_ends),
             (tails[1], indels[1].clip_ends),
         ];
+        // The indel evidence above keeps its own end margin; only the base counts lose the ends.
+        let (s1, s2) = (without_end_bases(m1, s1), without_end_bases(m2, s2));
         let overlap = cid1 == cid2
             && !s1.is_empty()
             && !s2.is_empty()
-            && s1[0].0 <= s2[n2 - 1].0
-            && s2[0].0 <= s1[n1 - 1].0;
+            && s1[0].0 <= s2[s2.len() - 1].0
+            && s2[0].0 <= s1[s1.len() - 1].0;
         if overlap {
             self.count_overlap_bases(cid1, ref1, [s1, s2], bounds);
         } else {
@@ -589,6 +591,17 @@ impl ShortReadVcfAccumulator {
         }
         count
     }
+}
+/// `bases` without the outermost aligned base at both mate ends, REF or ALT: it is often not
+/// templated by the RNA (first sequenced base), and no neighbour shows whether it is aligned right.
+fn without_end_bases<'a>(mate: Option<&MateAlignment>, bases: MateBases<'a>) -> MateBases<'a> {
+    let spans = mate.map_or(&[][..], MateAlignment::spans_slice);
+    let (Some(first), Some(last)) = (spans.first(), spans.last()) else {
+        return bases;
+    };
+    let lo = bases.partition_point(|b| b.0 <= first.start);
+    let hi = bases.partition_point(|b| b.0 + 1 < last.end);
+    bases.get(lo..hi).unwrap_or(&[])
 }
 /// One call per molecule where mates overlap: agreeing bases count once; on disagreement the mate
 /// at least `10` Phred higher wins (>= 90% posterior that it is the correct one), else no call.

@@ -2,6 +2,10 @@
 
 All notable releases of `pulsar` are summarized here. For detailed output-changing diffs and biological rationale, see [`docs/intended-divergences.md`](docs/intended-divergences.md).
 
+## [Unreleased]
+
+- **Short-read SNVs (OUTPUT-CHANGING):** the outermost aligned base at each end of a read no longer counts as evidence. At `DP >= 4`, false SNVs fall by `23%` on HG002 and `44%` on held-out HG001. The cost is `0.7%` and `1.3%` of the true SNVs, and a slightly lower `DP` and `AD`, also at `--vcf` sites and with `--ase-from-calls`. See [`docs/intended-divergences.md`](docs/intended-divergences.md#unreleased).
+
 ## [0.29.0] — 2026-12-31
 
 - **Speed and memory** ([`results/v029_audit.md`](results/v029_audit.md)): user CPU on HG002 data `-11%` (Illumina, 107M pairs), `-17%` (Kinnex, 5M reads) and `-2%` (ONT direct RNA, 7M reads), all fixes below included. The GRCh38 index build needs 8.3 GB instead of 12.0 GB. The AVX2 genome scan is now chosen at run time, so default builds use it.
