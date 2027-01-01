@@ -26,7 +26,7 @@ use std::arch::x86_64::{
 };
 
 use super::FreeEndScratch;
-use crate::aligner_long_nw::{NEG_INF, NwScratch, Row};
+use crate::aligner_long_nw::{NEG_INF, NwScratch, Row, lost_cause};
 
 /// Band-edge sentinel in `i16` (safe from `-6` underflow, far below `-15_014`, saturates to
 /// `NO_RUN` when doubled with `_mm256_adds_epi16`).
@@ -75,6 +75,10 @@ pub(super) fn run_rows_i16(s: &mut NwScratch, band: usize, b_stride: usize) -> i
             (prev_tb, row_tb),
             (&s.tm, c_hi),
         );
+        let row_max = || s.curr_dp_i16[c_lo..=c_hi].iter().max().map(|&m| m.into());
+        if let Some(score) = lost_cause(s.floor, (r, rows), row_max) {
+            return score;
+        }
         prev_hi = c_hi;
         std::mem::swap(&mut s.prev_dp_i16, &mut s.curr_dp_i16);
     }

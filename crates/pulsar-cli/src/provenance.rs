@@ -5,7 +5,7 @@ use pulsar_core::config::{PulsarConfig, sha256_hex};
 use pulsar_core::index::rayon::prelude::*;
 use pulsar_io::partial_file::{is_device_path, write_output};
 use pulsar_io::retry_io::RetryIo;
-use pulsar_io::sha_writer::{PreDigestGuard, sha256_reader};
+use pulsar_io::sha_writer::sha256_reader;
 use serde_json::{Value, json};
 use std::fs;
 use std::io;
@@ -91,9 +91,7 @@ pub(crate) fn spawn_input_digests(
             paths.push(p.to_path_buf());
         }
     }
-    let guard = PreDigestGuard::enter();
     let job = move || {
-        let _guard = guard;
         let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
         let cache = load_prov_digest_cache(&refs);
         let mut todo: Vec<(&Path, u64)> = refs

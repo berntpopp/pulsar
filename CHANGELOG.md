@@ -15,6 +15,8 @@ All notable releases of `pulsar` are summarized here. For detailed output-changi
 - **Gene copies in `splice-screen` (OUTPUT-CHANGING):** junctions of near-identical genes are pooled once for the cohort, not per sample in `align`. In 30 simulated samples, 20 junctions switched between copies, now none. `--out-fraser` has a new last column `paralog_group`.
 - **Benchmark correction:** the GIAB ONT direct RNA file labelled HG002 GM24385 appears to hold HG004 reads: its genotypes match HG004, not HG002. All earlier accuracy numbers for it, also those below, used the wrong truth. Against HG004, SNP F1 of v0.29.0 at `DP >= 15` is 0.662 (`minimap2 + bcftools`: 0.628), not 0.393. Alignments and calls do not change. See [`results/giab_ont_labels.md`](results/giab_ont_labels.md).
 - **H9A benchmark:** `smoke h9` now pools three files that are all HG002. `data_manifest.toml` has a new entry, `hg004_gm24143_ont_drna`, which must be downloaded for it: a full run now stops if one of the three files is missing, instead of scoring the others.
+- **Speed, same output:** wall time on full HG002 at 16 threads (mean of 2 runs) `-15.8%` for Illumina (1,171 to 986 s), `-14.6%` for Kinnex (362 to 309 s) and `-14.8%` for ONT direct RNA (435 to 370 s), measured with two runs side by side on one node. User CPU falls by 15.0% and 17.4%, and stays the same for ONT.
+- **Long-read memory, same output:** peak memory 12.6 to 9.4 GB (Kinnex) and 12.7 to 10.3 GB (ONT direct RNA). Packed reads wait in a temporary file, 0.5 byte per base; see [Files and safety checks](docs/cli-guide.md#files-and-safety-checks).
 
 ## [0.29.0] — 2026-12-31
 

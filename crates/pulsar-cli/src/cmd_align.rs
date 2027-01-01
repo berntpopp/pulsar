@@ -126,8 +126,8 @@ pub(crate) fn execute_align(opts: &AlignOpts) -> Result<(), EvalError> {
     let started_unix = current_unix_secs();
     let t0 = Instant::now();
     let input_paths: Vec<&Path> = opts.inputs().into_iter().map(|i| i.1).collect();
-    // No output means no sidecar, so nothing to hash; cap pre-hash to <= 2 threads so even
-    // BAM-less runs stay <= 21 threads, while BAM/SAM/CRAM runs drain pre-digests in Sha256Writer.
+    // No output means no sidecar, so nothing to hash. Hashing runs next to the alignment, so at most
+    // 2 threads.
     let workers = opts.config.threads.div_ceil(4).clamp(1, 2);
     let pre_digests = (!output_paths.is_empty())
         .then(|| spawn_input_digests(&input_paths, workers))

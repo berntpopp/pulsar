@@ -9,7 +9,7 @@ use crate::phasing::phasing_error::{
     compute_indel_het_gq, compute_indel_hom_qual, effective_platform, evaluate_indel_haplotype,
     fails_indel_allele_purity, fails_indel_strand_bias, indel_context_error,
 };
-use crate::phasing_alleles::{AlleleSite, tally_alleles};
+use crate::phasing_alleles::{AlleleSite, AlleleTally, tally_alleles};
 use crate::phasing_indel::{DiscoveredRnaIndel, IndelKey, resolve_indel_phase};
 use crate::phasing_indel_cigar::{IndelCand, max_flank_mismatches};
 use crate::phasing_model::HomModel;
@@ -178,8 +178,7 @@ pub(crate) fn hom_evidence<R: ReadSeqs + ?Sized>(
         .filter_map(|(i, (c, _))| Some((i, AlleleSite::indel(&chr.ref_seq, &c.0, max_mm)?)))
         .unzip();
     let tallies = tally_alleles(chr, (reads, alignments, r_list), &sites, pre_oriented);
-    let mut out = vec![None; cands.len()];
-    for ((i, site), mut tally) in idx.into_iter().zip(&sites).zip(tallies) {
+    let evidence = |((i, site), mut tally): ((usize, &AlleleSite), AlleleTally)| {
         let (rival, alt) = (
             other_allele_reads(cands, site.window(), i),
             n_alt(&cands[i]),
@@ -191,13 +190,24 @@ pub(crate) fn hom_evidence<R: ReadSeqs + ?Sized>(
         } else {
             0
         };
-        out[i] = Some(HomEvidence {
+        let evidence = HomEvidence {
             cover: tally.cover,
             alt: tally.alt(),
             reference: tally.reference(),
             other: tally.best_other().max(third),
             rivals: Some(tally.take_rivals(site)),
-        });
+        };
+        (i, evidence)
+    };
+    let found: Vec<(usize, HomEvidence)> = idx
+        .into_par_iter()
+        .zip(&sites)
+        .zip(tallies)
+        .map(evidence)
+        .collect();
+    let mut out = vec![None; cands.len()];
+    for (i, e) in found {
+        out[i] = Some(e);
     }
     out
 }

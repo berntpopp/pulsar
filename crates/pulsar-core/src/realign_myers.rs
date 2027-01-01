@@ -37,14 +37,12 @@ pub fn realign_abridged_gapped(
     diff_fn: impl Fn(i8) -> PlanePair,
 ) -> Option<GappedIndelHit> {
     let m = usize::from(read.len);
-    if m < 16 {
-        return None;
-    }
     let base_pair: PlanePair = (*base_planes.0, *base_planes.1);
     let base_errs = count_range_ones(&base_pair.0, 0, m);
-    if base_errs < 2 {
+    if m < 16 || base_errs < 2 {
         return None;
     }
+    let ends = BaseErrorEnds::new(&base_pair.0, m);
     let mut planes = [([0u64; 3], [0u64; 3]); 21];
     planes[10] = base_pair;
     let mut best1: Option<(usize, GappedIndelHit)> = None;
@@ -54,9 +52,10 @@ pub fn realign_abridged_gapped(
             let p_s = diff_fn(s);
             planes[usize::try_from(s + 10).unwrap_or(10)] = p_s;
             let cap = best1.map_or(usize::MAX, |(ed, _)| ed.saturating_sub(1));
+            let limits = (m, base_errs, max_edits);
             for cand in [
-                eval_one_indel_pair((0, &base_pair), (s, &p_s), (m, base_errs, max_edits), cap),
-                eval_one_indel_pair((s, &p_s), (0, &base_pair), (m, base_errs, max_edits), cap),
+                eval_one_indel_pair((0, &base_pair), (s, &p_s), limits, cap, (&ends, true)),
+                eval_one_indel_pair((s, &p_s), (0, &base_pair), limits, cap, (&ends, false)),
             ]
             .into_iter()
             .flatten()
@@ -98,11 +97,77 @@ pub fn realign_abridged_gapped(
     }
 }
 
+/// Largest edit cap of [`eval_one_indel_pair`]: `m >> 3` at `m = 192`.
+const MAX_SPLIT_EDITS: usize = 24;
+
+/// Positions of the first and last errors of the base diagonal, which is one side of every pair.
+struct BaseErrorEnds {
+    /// `first[t]`: the `t + 1`-th error, or `m`.
+    first: [u8; MAX_SPLIT_EDITS + 1],
+    /// `last[t]`: one past the `t + 1`-th last error, or 0.
+    last: [u8; MAX_SPLIT_EDITS + 1],
+}
+
+impl BaseErrorEnds {
+    #[expect(clippy::cast_possible_truncation, reason = "positions <= m <= 192")]
+    fn new(ew: &[u64; 3], m: usize) -> Self {
+        let (mut first, mut last) = ([m as u8; 25], [0u8; 25]);
+        let mut n = 0;
+        'f: for (w, &word) in ew.iter().enumerate() {
+            let mut x = word;
+            while x != 0 {
+                if n == first.len() {
+                    break 'f;
+                }
+                first[n] = (w * 64 + x.trailing_zeros() as usize) as u8;
+                n += 1;
+                x &= x - 1;
+            }
+        }
+        n = 0;
+        'l: for (w, &word) in ew.iter().enumerate().rev() {
+            let mut x = word;
+            while x != 0 {
+                if n == last.len() {
+                    break 'l;
+                }
+                let b = x.ilog2();
+                last[n] = (w * 64 + b as usize + 1) as u8;
+                n += 1;
+                x ^= 1 << b;
+            }
+        }
+        Self { first, last }
+    }
+
+    /// Whether every split has more than `t` edits (`every_split_exceeds`), from one count on the
+    /// shifted diagonal `ew`; the base diagonal lies left of the split if `base_left`.
+    fn every_split_exceeds(
+        &self,
+        ew: &[u64; 3],
+        (m, ins): (usize, usize),
+        t: usize,
+        base_left: bool,
+    ) -> bool {
+        let Some(b_max) = m.checked_sub(ins + 4).filter(|&b| b >= 4) else {
+            return true;
+        };
+        if base_left {
+            let hi = usize::from(self.first[t]).min(b_max);
+            hi < 4 || count_range_ones(ew, hi + ins, m) > t
+        } else {
+            let lo = usize::from(self.last[t]).saturating_sub(ins).max(4);
+            lo > b_max || count_range_ones(ew, 0, lo) > t
+        }
+    }
+}
+
 fn eval_one_indel_pair(
     left: (i8, &PlanePair),
     right: (i8, &PlanePair),
     (m, base_errs, max_edits): (usize, usize, u8),
     best_cap: usize,
+    (ends, base_left): (&BaseErrorEnds, bool),
 ) -> Option<(usize, GappedIndelHit)> {
     let (s_l, (ew_l, aw_l)) = left;
     let (s_r, (ew_r, aw_r)) = right;
@@ -113,7 +178,10 @@ fn eval_one_indel_pair(
     // an exact early exit (it skips ~90 % of calls on 2x150 SR data).
     let t = (base_errs.checked_sub(2)?).min(m >> 3).min(best_cap);
     let t = t.min(usize::from(max_edits).checked_sub(1 + usize::from(delta.unsigned_abs() >> 3))?);
-    if every_split_exceeds(ew_l, ew_r, (m, ins), t) {
+    let shifted = if base_left { ew_r } else { ew_l };
+    let exceeds = ends.every_split_exceeds(shifted, (m, ins), t, base_left);
+    debug_assert_eq!(exceeds, every_split_exceeds(ew_l, ew_r, (m, ins), t));
+    if exceeds {
         return None;
     }
     let (split, ed_sum) = best_range_indel_split(ew_l, ew_r, (0, m), ins)?;

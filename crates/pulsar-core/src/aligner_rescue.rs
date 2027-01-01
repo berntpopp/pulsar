@@ -20,6 +20,10 @@ use crate::splicing::{AlignedSpan, CandidateJunction, SpliceStrand};
 
 const OVERHANG_XDROP: i32 = 9;
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent search switches of one candidate"
+)]
 pub(crate) struct CoreContext<'a> {
     pub(crate) chr: &'a IndexedChrom,
     pub(crate) read: &'a PackedRead2Bit,
@@ -36,6 +40,8 @@ pub(crate) struct CoreContext<'a> {
     pub(crate) pair_sites: bool,
     /// `(min donor, max acceptor)` a de novo overhang partner may take (`mate_partner_bound`).
     pub(crate) partner_bound: (usize, usize),
+    /// Only a placement without an edit matters ([`GenomicCand::exact_only`](crate::aligner_verify)).
+    pub(crate) exact_only: bool,
 }
 
 #[derive(Copy, Clone)]
@@ -203,6 +209,8 @@ pub(crate) fn overhang_qual(len: usize, edits: u8) -> i32 {
 /// Skip the de novo search if a GTF/learned hit explains the whole overhang (a partial one, e.g.
 /// `5M` onto a far annotated acceptor + `5S`, must not hide a full-length novel junction) with `<= 1`
 /// edit, or 0 under `junction.exact_annot` (`#365`: an exact novel site near an annotated one).
+/// Under `exact_only` a partial known hit still has to lose to a better novel one: kept, it could be
+/// extended to an exact placement that the full search never finds.
 #[inline]
 fn skip_denovo_overhang(
     ctx: &CoreContext<'_>,
@@ -220,6 +228,7 @@ fn skip_denovo_overhang(
     });
     let max_edits = u8::from(!ctx.cfg.junction.exact_annot);
     best.is_some_and(|h| h.edits <= max_edits && count_range_ones(&ctx.read.hq_mask, lo, hi) == 0)
+        || (ctx.exact_only && best.is_none())
         || rem < 5
         || core_len < ctx.min_denovo_core
         || count_range_ones(&ctx.err_words, core.0, core.1) > 2 + (core_len >> 4)

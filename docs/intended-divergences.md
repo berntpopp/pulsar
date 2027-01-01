@@ -71,6 +71,10 @@ junctions require exact positions.
 - **Trade-off:** in a single table, the reads of a gene and its copy are no longer added up. Tables of older versions still
   work, but are pooled per sample. Do not mix them with new ones, which can cause false events (`splice-screen` warns):
   run `align` again for the whole cohort.
+### Golden gate: a gene with an exact copy on the other strand
+
+- **Affected:** no output. `fixtures/golden/manifest.tsv` gains two rows for a new test, written by the version before the
+  speed changes. All other rows are unchanged.
 
 ## v0.29.0
 

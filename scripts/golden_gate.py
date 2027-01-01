@@ -187,6 +187,8 @@ def steps() -> list[Step]:
                               {"sam": "sam", "fusions": "tsv"}, *fus))  # fmt: skip
     out.append(align_step("sr_fusion", "sr", ("--pair", "{data}/fus_R1.fq", "{data}/fus_R2.fq"),
                           {"sam": "sam", "fusions": "tsv"}, *fus))  # fmt: skip
+    out.append(align_step("sr_inverted_copy", "sr", ("--single", "{data}/inv.fq"), {"sam": "sam", "counts": "tsv"},
+                          "--fasta", "{data}/inv.fa", "--gtf", "{data}/inv.gtf"))  # fmt: skip
     n, rank = golden_data.N_SAMPLES, golden_data.RANK_SAMPLES
     calls = {"tsv": "tsv", "tsv.samples.tsv": "tsv"}
     bb, nb = (("--null", null, "--latent-q", "2") for null in ("bb-ae", "nb-ae"))
@@ -336,6 +338,7 @@ def gate(binary: Path, manifest: Path, update: bool) -> list[str]:
         data.mkdir()
         golden_data.reads(GOLDEN, data)
         golden_data.fusion(data)
+        golden_data.inverted_copy(data)
         golden_data.cohort(data / "cohort")
         res = run_all(binary, work)
         errors = fixture_errors() + res.errors
