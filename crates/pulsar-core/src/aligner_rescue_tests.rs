@@ -1,6 +1,7 @@
 use super::{CoreContext, rescue_left_overhang, rescue_right_overhang};
 use crate::aligner::{IndexContig, IndexTranscript, VariantSplicedIndex};
 use crate::aligner_exec::AlignConfig;
+use crate::aligner_verify::{GenomicCand, verify_genomic_candidate};
 use crate::seq::PackedRead2Bit;
 use crate::splicing::SpliceStrand;
 use rand::{Rng, SeedableRng};
@@ -191,4 +192,51 @@ fn high_error_overhang_uses_fallback_second_10mer_only_when_core_has_edits() {
         (l_hit.junc.0, l_hit.junc.1, l_hit.edits),
         (10_200, 15_000, 3)
     );
+}
+
+/// Exons A-B-C-D with one annotated junction per transcript. Without a spliced copy of B-C-D behind
+/// them the read is exact; with one, the search prefers the copy, which costs an edit. `exact_only`
+/// must not report an exact placement that the full search does not find.
+#[test]
+fn exact_only_finds_an_exact_placement_only_if_the_full_search_does() {
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(429);
+    let mut s: Vec<u8> = (0..8_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+    let exons = [
+        (1_000, 1_100),
+        (1_500, 1_530),
+        (2_000, 2_020),
+        (2_500, 2_600),
+    ];
+    for w in exons.windows(2) {
+        s[w[0].1..w[0].1 + 6].copy_from_slice(b"GTAAGT");
+        s[w[1].0 - 6..w[1].0].copy_from_slice(b"TTTCAG");
+    }
+    let mrna: Vec<u8> = exons.iter().flat_map(|e| &s[e.0..e.1]).copied().collect();
+    let read = PackedRead2Bit::from_ascii(&mrna[60..200], &[b'I'; 140]);
+    let site = |p: usize| u32::try_from(p).unwrap();
+    let txs: Vec<_> = (exons.windows(2))
+        .map(|w| IndexTranscript {
+            chrom_id: 0,
+            strand: SpliceStrand::Forward,
+            exons: w.iter().map(|e| (site(e.0), site(e.1))).collect(),
+        })
+        .collect();
+    let cfg = AlignConfig::default();
+    for copy in [false, true] {
+        if copy {
+            s[4_994..5_000].copy_from_slice(b"TTTCAG");
+            s[5_000..5_150].copy_from_slice(&mrna[100..]);
+        }
+        let (name, seq) = ("c1".into(), s.clone());
+        let index = VariantSplicedIndex::build(&[IndexContig { name, seq }], &[], &txs);
+        for exact_only in [false, true] {
+            let cand = GenomicCand {
+                exact_only,
+                ..GenomicCand::new(0, false, (1_060, 0), (1_060, 0))
+            };
+            let found = verify_genomic_candidate(&index, &read, cand, &cfg);
+            let exact = found.is_some_and(|m| m.edit_distance == 0);
+            assert_eq!(exact, !copy, "copy {copy}, exact_only {exact_only}");
+        }
+    }
 }
