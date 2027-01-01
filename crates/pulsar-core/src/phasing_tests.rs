@@ -451,11 +451,18 @@ fn rank2_hom_alt_indel_enforces_depth_af_and_qual_floor() {
         let hifi_cfg = PhasingConfig {
             platform,
             allow_homopolymer_indels: true,
+            min_hom_depth: 5,
             ..PhasingConfig::default()
         };
         let h5 = genotype_indel_candidate(key.clone(), &alt5, &ctx5, &[], &hifi_cfg)
             .expect("clean 5/5 HiFi 1/1 indel must PASS");
         assert!(h5.hom_alt && h5.depth == 5 && h5.alt_count == 5);
+        // An explicit 8 is not read as the HiFi default of 5.
+        let eight = PhasingConfig {
+            min_hom_depth: 8,
+            ..hifi_cfg
+        };
+        assert!(genotype_indel_candidate(key.clone(), &alt5, &ctx5, &[], &eight).is_none());
     }
 }
 

@@ -19,6 +19,8 @@ All notable releases of `pulsar` are summarized here. For detailed output-changi
 - **Long-read memory, same output:** peak memory 12.6 to 9.4 GB (Kinnex) and 12.7 to 10.3 GB (ONT direct RNA). Packed reads wait in a temporary file, 0.5 byte per base; see [Files and safety checks](docs/cli-guide.md#files-and-safety-checks).
 - **Short reads (OUTPUT-CHANGING):** a second copy of a gene is now found when one copy has many isoforms. On 2 million simulated pairs, ties reported as unique fell from 7,058 to 390 mates and wrong places with `MAPQ` 60 from 1,159 to 655.
 - **Long-read speed, same output:** read bases are packed with a lookup table and stored next to the alignment, and spill files and indel events are handled in parallel. Wall time on full HG002, on top of the changes above: `-22.9%` for Kinnex and `-18.5%` for ONT direct RNA (mean of 2 runs). With a small genome and reads of 30 kb or more, peak memory rises by 10-25%.
+- **Long-read SNV calls (OUTPUT-CHANGING):** more SNVs at low depth with `hifi`, homozygous sites with a few deviating reads are no longer missing, and `--call-preset sensitive` no longer passes RNA-editing sites because of weak links. SNV F1 at `DP >= 4`, default preset: HG002 Kinnex 0.752 → 0.759, HG001 Iso-Seq 0.735 → 0.743, HG005 MAS-seq 0.742 → 0.751, HG004 ONT dRNA 0.544 → 0.550. See [`docs/intended-divergences.md`](docs/intended-divergences.md#unreleased).
+- **`hifi` settings:** `phasing.min_hom_depth = 8` is no longer silently read as 5. The default of 5 is now part of the written configuration, which changes its checksum.
 
 ## [0.29.0] — 2026-12-31
 

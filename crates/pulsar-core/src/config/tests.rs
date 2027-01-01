@@ -200,10 +200,11 @@ fn default_toml_and_json_byte_identical_for_all_presets() {
     for (preset, name, max_edits, min_af, max_af) in cases {
         let cfg = PulsarConfig::from_preset(preset);
         let got = cfg.to_toml_string();
-        assert_eq!(
-            got,
-            expected_pre_wave3_toml(name, max_edits, min_af, max_af)
-        );
+        let mut want = expected_pre_wave3_toml(name, max_edits, min_af, max_af);
+        if preset == PulsarPreset::Hifi {
+            want = want.replace("sj_margin = 5\n", "sj_margin = 5\nmin_hom_depth = 5\n");
+        }
+        assert_eq!(got, want);
         let json = serde_json::to_string(&cfg).unwrap();
         for omitted in [
             "short_vcf",

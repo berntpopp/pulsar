@@ -367,6 +367,52 @@ fn rank2_hifi_left_norm_repeat_shifting_into_acceptor_is_rejected() {
     );
 }
 
+/// With `hifi`, a het that no linked variant supports needs `min_hom_depth` reads, like a
+/// homozygous call, and ALT in half of few reads. A>G may be ADAR editing at these depths.
+#[test]
+fn hifi_unlinked_het_follows_min_hom_depth_and_keeps_shallow_a_to_g_as_editing() {
+    use crate::phasing::phasing_error::singleton_passes_platform;
+    let index = VariantSplicedIndex::build(&[], &[], &[]);
+    for (min_hom_depth, (r, a), want) in [
+        (5, (2, 2), false),
+        (5, (3, 2), false),
+        (5, (2, 3), true),
+        (4, (2, 2), true),
+        (4, (4, 2), false),
+        (4, (3, 3), true),
+        (8, (3, 2), false),
+        (8, (3, 3), true),
+        (20, (3, 4), true),
+    ] {
+        let cfg = PhasingConfig {
+            platform: Some(LongReadPlatform::Hifi),
+            min_hom_depth,
+            ..PhasingConfig::default()
+        };
+        for (ref_base, alt_base, is_edit) in [(b'A', b'C', false), (b'A', b'G', true)] {
+            let v = DiscoveredRnaVariant {
+                chrom_id: 0,
+                pos_0b: 100,
+                ref_base,
+                alt_base,
+                ref_count: r,
+                alt_count: a,
+                depth: r + a,
+                af: f64::from(a) / f64::from(r + a),
+                gq: 22,
+                strand: SpliceStrand::Forward,
+                class: VariantClass::GermlineHet,
+                phase_set_1b: None,
+                alt_on_hap1: false,
+                linkage_r2: 0.0,
+            };
+            let pass = singleton_passes_platform(&index, &v, &cfg, None);
+            let want = want && (!is_edit || r + a >= 6);
+            assert_eq!(pass, want, "{min_hom_depth} {r}+{a} edit {is_edit}");
+        }
+    }
+}
+
 #[test]
 fn rank3_platform_singletons_and_strand_bias_gates() {
     use crate::aligner::IndexContig;

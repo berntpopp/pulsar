@@ -158,6 +158,14 @@ Variants in genes with little or no expression (`DP < 8`) cannot be called relia
 - **SNVs that create or extend a homopolymer (ONT):** Reads often lose a base in such a run. pulsar treats this as read
   error up to 5% of reads per base of the run. Heterozygous sites are recovered if the same reads link them to a phased
   variant. Others can be missed, or called `1/1` with a low `GQ`.
+- **Heterozygous SNVs without a linked variant (`hifi`):** need at least 5 reads, or 4 with `--call-preset sensitive`, and
+  the variant in half of them (3 reads from a depth of 5). Possible A-to-I editing sites need 6 reads, else they are
+  marked `RNA_EDIT`. If the strand of the gene rules out editing, the 6 reads are not needed.
+  `GQ` compares genotypes only and does not say how likely the variant is real. At 4 or 5 reads it is 20 to 29, yet 4% to
+  7% of these calls are false (HG001, HG002, HG005), and 8% to 14% with `--call-preset sensitive`. Filter by `DP` if this
+  matters.
+- **RNA editing and `phasing.min_edge_r2`:** links to `A>G`/`T>C` sites need `r² >= 0.65`, also if the setting is lower, as
+  with `--call-preset sensitive`. Editing sites on the same reads can still support each other and pass as phased variants.
 - **Homozygous calls need evidence:** `1/1` needs at least 5 informative reads with `hifi` and 8 with `ont-cdna`, and no
   sign of a second haplotype. Possible RNA-editing sites inside an editing motif also need 18 reads with `ont-cdna`, all
   showing the variant. Since v0.28.0, `ont-drna` uses base qualities instead of a fixed read count. In simulations with
@@ -173,7 +181,8 @@ Variants in genes with little or no expression (`DP < 8`) cannot be called relia
 - **Do not filter `1/1` calls by `GQ`.** RNA alone cannot rule out a heterozygote with one silent allele, so `GQ` stays
   low: at most 16 at 40 reads, 20 at 100, 23 at 200, and 32 at 1,500. It is capped at 10 if several reads differ from the
   alternative allele by one inserted or deleted base, and an intron over the site can lower it to 1. Use `QUAL` to judge
-  whether a variant is present.
+  whether a variant is present. Exception: homozygous sites with several deviating reads, which v0.29.0 left out.
+  They have `GQ` 1, and 15% to 25% of them are false, mostly with `QUAL` 99 too.
 - **Heterozygotes called `1/1`:** This happens if RNA does not show the other allele, for example because of a silent
   allele, exon skipping, or a transcript that ends before the site. With ONT, it also happens when two short deletions of
   similar length lie opposite each other at a 75:25 ratio (10 of 36 sites at 40 reads). All such calls had `GQ <= 16`.
