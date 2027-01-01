@@ -1,5 +1,7 @@
 # `v0.27` Wave 0 (`P0.6`) — HG002 dRNA 4-Arm No-QUAL Ablation & Offline QUAL Informativeness
 
+> **Correction (2027-01-01):** one of the three pooled "HG002" ONT direct RNA files on this page (GM24385) holds HG004 reads, so the accuracy scores mix mother and son. See [`giab_ont_labels.md`](giab_ont_labels.md); the numbers below are unchanged.
+
 **Gate verdict for Wave 3 `P3.2` (`#420` 2-bit QUAL): `GO`**
 
 - **Decisive GO basis (offline QUAL signal beyond HP + DRACH/GUUC context):** Across `13,424,378` aligned primary bases (`MAPQ >= 15`) at GIAB HG002 truth-homozygous reference (`0/0`) sites, 4-bin (`2-bit`) QUAL explains **`17.75%`** of error entropy *conditioned on* `(HP, DRACH/GUUC)` ($I(\text{err}; Q \mid \text{HP}, \text{mod}) = 0.03544$ bits), which is **`167×`** the signal of `(HP, DRACH/GUUC)` context alone ($I(\text{err}; \text{HP}, \text{mod}) = 0.000213$ bits, `0.11%`). Every `(HP, mod)` stratum exhibits strictly monotone mismatch rates across `Q<10 > Q10-14 > Q15-19 > Q>=20` with a **`15.9×–37.0×`** dynamic range. Directly on baseline PASS calls, **`6/9` (`66.7%`)** of high-confidence het FPs have `mean_alt_Q <= 10.0` (`50%–100%` of ALT reads at `Q < 10`) and lie outside `DRACH`/`GUUC`.

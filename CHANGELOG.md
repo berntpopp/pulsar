@@ -13,6 +13,8 @@ All notable releases of `pulsar` are summarized here. For detailed output-changi
 - **Faster BAM output:** the sorted parts of a BAM are merged on all threads, and unmapped records are kept uncompressed on disk. Wall time on full HG002: `1016 s -> 937 s` (Illumina, 107M pairs) and `402 s -> 387 s` (ONT direct RNA, 7M reads). Same output; unmapped `2×150` pairs need about three times the temporary disk space (`0.64 GB` per million pairs).
 - **Files in STAR's formats (opt-in):** `--out-star-counts` (`ReadsPerGene.out.tab` with all three strand columns), `--out-star-log` (`Log.final.out`) and `--mapq-unique 255`. Default output does not change. See [`docs/compatibility.md`](docs/compatibility.md).
 - **Gene copies in `splice-screen` (OUTPUT-CHANGING):** junctions of near-identical genes are pooled once for the cohort, not per sample in `align`. In 30 simulated samples, 20 junctions switched between copies, now none. `--out-fraser` has a new last column `paralog_group`.
+- **Benchmark correction:** the GIAB ONT direct RNA file labelled HG002 GM24385 appears to hold HG004 reads: its genotypes match HG004, not HG002. All earlier accuracy numbers for it, also those below, used the wrong truth. Against HG004, SNP F1 of v0.29.0 at `DP >= 15` is 0.662 (`minimap2 + bcftools`: 0.628), not 0.393. Alignments and calls do not change. See [`results/giab_ont_labels.md`](results/giab_ont_labels.md).
+- **H9A benchmark:** `smoke h9` now pools three files that are all HG002. `data_manifest.toml` has a new entry, `hg004_gm24143_ont_drna`, which must be downloaded for it: a full run now stops if one of the three files is missing, instead of scoring the others.
 
 ## [0.29.0] — 2026-12-31
 

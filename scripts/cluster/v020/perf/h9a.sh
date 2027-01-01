@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # H9A run (v0.19.1 protocol): one `smoke h9` on GIAB HG002 ONT dRNA 3 x 25k reads, 16 threads.
+# The GM24385 file of that protocol holds HG004 reads (results/giab_ont_labels.md); kept to reproduce the old numbers.
 # Usage: sbatch -J h9_<tag>_r<n> h9a.sh <tag> <rep>   (binary: $V/target-<tag>/release/pulsar; tag e.g. i020-v3)
 # rc=1 from `smoke h9` is the H9A gate verdict (gate_passed=false), not a crash.
 #SBATCH -p short -c 16 --mem=48G -t 1:00:00 --constraint=broadwell --exclude=hpc-node

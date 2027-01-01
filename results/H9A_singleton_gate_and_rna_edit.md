@@ -1,5 +1,7 @@
 # H9A — Whole-genome singleton gate & `RNA_EDIT` relabel sweep (`#343`)
 
+> **Correction (2027-01-01):** one of the three pooled "HG002" ONT direct RNA files on this page (GM24385) holds HG004 reads, so the accuracy scores mix mother and son. See [`giab_ont_labels.md`](giab_ont_labels.md); the numbers below are unchanged.
+
 - **Verdict:** keep both as they are (no code change). Neither knob limits H9A SNP recall.
 - **Data:** GIAB `HG002` ONT dRNA, 3 × 25k reads (`data_manifest.toml` `hg002_*_ont_drna`), GRCh38 + GENCODE v46,
   truth v4.2.1 phased VCF restricted to pulsar's `HG002_callable_dp4.bed`; `hap.py --engine vcfeval`.

@@ -1,5 +1,7 @@
 # H9A — Phasing & RNA indel issues `#330`, `#331`, `#341`, `#342`, `#343` and the SNP precision bisect
 
+> **Correction (2027-01-01):** one of the three pooled "HG002" ONT direct RNA files on this page (GM24385) holds HG004 reads, so the accuracy scores mix mother and son. See [`giab_ont_labels.md`](giab_ont_labels.md); the numbers below are unchanged.
+
 - **Branch:** `fix/gh-phasing-330-343` off `3ac6396`. Commits: `86183f9` (#341), `90074e4` (#342), `a41c5db` (#330),
   `515c97e` + `ae3c3d2` (#331), `83a312b` (#343, see `H9A_singleton_gate_and_rna_edit.md`).
 - **Data:** GIAB `HG002` ONT dRNA, 3 × 25k reads (`hg002_gm24385/gm26105/gm27730_ont_drna` in `data_manifest.toml`),

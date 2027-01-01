@@ -1,5 +1,7 @@
 # v0.29 audit: speed and correctness
 
+> **Correction (2027-01-01):** the full-depth "HG002" ONT direct RNA file on this page (GM24385) holds HG004 reads, so its accuracy scores used the wrong truth. See [`giab_ont_labels.md`](giab_ont_labels.md); the numbers below are unchanged.
+
 - **Baseline:** `5867cf2` (v0.28.0). **Speed only:** `5fda9dd`. **First round of fixes:** `f164b17`. **Final build:** `1e6f595`.
 - **Hardware:** Intel Cascade Lake cluster nodes, 16 threads. CPU comparisons ran alternately on one exclusive node.
 - **Data:** HG002 Illumina (107.4M pairs), Kinnex (5.00M) and ONT direct RNA (7.01M); HG001 ONT direct RNA (150,000, held

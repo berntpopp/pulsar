@@ -27,8 +27,10 @@ use crate::long_read::{load_bench_contigs, load_mapped_gtf};
 use crate::real_data::{EvalError, align_pairs, check_exists};
 use crate::smoke::SmokeScale;
 
+/// The three ONT direct RNA files that hold `HG002` reads. Two file names appear swapped: by
+/// genotype, "`HG002_GM24385`" is `HG004` and "`HG004_GM24143`" is `HG002` (`results/giab_ont_labels.md`).
 const HG002_ONT_FILES: [&str; 3] = [
-    "HG002_GM24385_ONT_dRNA.fastq.gz",
+    "HG004_GM24143_ONT_dRNA.fastq.gz",
     "HG002_GM26105_ONT_dRNA.fastq.gz",
     "HG002_GM27730_ONT_dRNA.fastq.gz",
 ];
@@ -323,11 +325,11 @@ fn load_hg002_ont_reads(
     h9_dir: &Path,
     max_long: Option<usize>,
 ) -> Result<(usize, Vec<Vec<u8>>), EvalError> {
-    let paths: Vec<_> = HG002_ONT_FILES
-        .iter()
-        .map(|f| h9_dir.join(f))
-        .filter(|p| p.exists())
-        .collect();
+    let mut paths = HG002_ONT_FILES.map(|f| h9_dir.join(f)).to_vec();
+    if max_long.is_none() {
+        paths.iter().try_for_each(|p| check_exists(p))?;
+    }
+    paths.retain(|p| p.exists());
     let chunks = paths
         .par_iter()
         .map(|p| read_long_fastq(p, max_long))
@@ -679,4 +681,13 @@ fn assemble_h9_report(
         fraser2_significant_outliers,
         pass,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn full_h9a_run_needs_all_three_ont_files() {
+    let dir = Path::new("no-such-h9-dir");
+    let full = load_hg002_ont_reads(dir, None);
+    assert!(matches!(full, Err(EvalError::MissingData(p)) if p.contains(HG002_ONT_FILES[0])));
+    assert!(matches!(load_hg002_ont_reads(dir, Some(128)), Ok((0, _))));
 }
