@@ -10,6 +10,7 @@ This guide describes pulsar v0.29.0 and the unreleased changes on `main`. For in
 - [`pulsar outrider`](#pulsar-outrider)
 - [Configuration](#configuration)
 - [Files and safety checks](#files-and-safety-checks)
+- [Using the output with other tools](#using-the-output-with-other-tools)
 - [Other commands and exit codes](#other-commands-and-exit-codes)
 
 `pulsar <command> --help` prints a short usage line with all options.
@@ -325,6 +326,36 @@ pulsar refuses:
 - a FASTA with empty or repeated contigs, a GTF without exons, or a damaged `.gz` file
 - compressed SAM output (`-o x.sam.gz`)
 - paths that are not valid UTF-8
+
+## Using the output with other tools
+
+**Do not search for fusions in a pulsar BAM with Arriba or STAR-Fusion.** They need the chimeric records or the
+`Chimeric.out.junction` file of STAR, which pulsar does not write. Arriba gives no error: it finishes with exit code 0 and
+reports 0 fusions. It also missed the BCR::ABL1 fusion in its own test reads, which `--out-fusions` finds. Use
+[`--out-fusions`](#fusions), or align with STAR for these tools.
+
+The table shows what was run with the files of v0.29.0: one unstranded human sample (HG002, 1 million pairs, GRCh38, GENCODE
+46; 100,000 Kinnex reads for IsoQuant). "Works" means that the tool reads the file and gives a result. Counts and alignments
+still [differ from those of STAR](intended-divergences.md#differences-from-other-tools).
+
+| Tool | pulsar file | Result |
+| --- | --- | --- |
+| featureCounts, HTSeq | BAM | Works |
+| FRASER 2.6.1 | BAM | Works |
+| OUTRIDER | `--out-counts` | Works |
+| regtools, LeafCutter, RSeQC, Picard | BAM | Works |
+| rMATS | BAM | Works, but leaves out 156,430 reads as `NOT_PAIRED` (none with STAR) |
+| GATK `SplitNCigarReads`, `HaplotypeCaller` | BAM | Works; tested on chr22 |
+| IsoQuant | Long-read BAM | Works; tested on chr22 |
+| STAR, as `--sjdbFileChrStartEnd` | `--out-sj` | Works |
+| Arriba 2.5.1 | BAM | **Reports 0 fusions without an error** |
+| STAR-Fusion | None | Not run; its input `Chimeric.out.junction` is not written |
+| Filters for `MAPQ` 255, such as `samtools view -q 255` | BAM | **Keep no reads**: unique reads have a `MAPQ` of up to 60 |
+| MultiQC | `--out-qc` and the other files | Finds nothing: there is no `Log.final.out` |
+| Salmon with alignments | BAM | Stops with an error: it needs alignments to transcripts |
+| Outrigger | BAM | Crashes on unmapped reads; `--out-sj` works with old versions of Python and pandas |
+
+Not tested: DROP, nf-core pipelines, kallisto, and ONT reads.
 
 ## Other commands and exit codes
 

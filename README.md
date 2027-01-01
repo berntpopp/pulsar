@@ -121,6 +121,12 @@ pulsar splice-screen -o splicing.tsv s1=s1.fraser.tsv s2=s2.fraser.tsv ...
 pulsar outrider -o expression.tsv s1=s1.counts.tsv s2=s2.counts.tsv ...
 ```
 
+## Use with other tools
+
+Many tools read pulsar's BAM files and tables, among them featureCounts, FRASER, rMATS, and GATK. **Arriba and STAR-Fusion do
+not work with them: Arriba reports 0 fusions and gives no error.** Use `--out-fusions` instead. The command-line guide lists
+[which tools were tested](docs/cli-guide.md#using-the-output-with-other-tools).
+
 ## Known limits
 
 Default calling favors precision (`DP >= 8`) and misses low-depth variants (`DP 4–7`); use `--call-preset sensitive`

@@ -15,6 +15,9 @@ error rates come from simulated data.
 - **Batch effects are not corrected.** All samples must match in tissue and library protocol.
 - **`--out-cram` does not write standard CRAM.** `samtools`, IGV, and GATK cannot read it. Use BAM.
 
+- **Arriba reports 0 fusions on a pulsar BAM, without an error.** Use `--out-fusions`. See
+  [which tools can read pulsar's files](cli-guide.md#using-the-output-with-other-tools).
+
 These features are not available: a per-site allele count table like that of `GATK ASEReadCounter`, `--out-sj` for long
 reads, and stable identifiers for groups of near-identical genes.
 
