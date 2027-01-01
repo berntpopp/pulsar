@@ -6,6 +6,7 @@ All notable releases of `pulsar` are summarized here. For detailed output-changi
 
 - **Speed, same output:** wall time on full HG002 at 16 threads (mean of 2 runs) `-15.8%` for Illumina (1,171 to 986 s), `-14.6%` for Kinnex (362 to 309 s) and `-14.8%` for ONT direct RNA (435 to 370 s), measured with two runs side by side on one node. User CPU falls by 15.0% and 17.4%, and stays the same for ONT.
 - **Long-read memory, same output:** peak memory 12.6 to 9.4 GB (Kinnex) and 12.7 to 10.3 GB (ONT direct RNA). Packed reads wait in a temporary file, 0.5 byte per base; see [Files and safety checks](docs/cli-guide.md#files-and-safety-checks).
+- **Long-read junctions (OUTPUT-CHANGING):** a novel junction that its only read matches exactly is no longer moved to a known site, skipped annotated exons are put back, and an exact gene copy wins over a diverged annotated one. False junctions on simulated reads fall by 6-10% (HiFi), 12-18% (ONT cDNA) and 12-18% (ONT direct RNA). See [`docs/intended-divergences.md`](docs/intended-divergences.md#unreleased).
 
 ## [0.29.0] — 2026-12-31
 
