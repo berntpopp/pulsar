@@ -71,7 +71,7 @@ Precision / recall / F1 at sites with at least the given read depth (`DP`).
 | Illumina | pulsar v0.28.0 | 0.551 / 0.430 / 0.483 | 0.551 / 0.711 / **0.621** | 0.642 / 0.878 / 0.742 |
 | | `STAR + bcftools` | 0.516 / 0.475 / **0.494** | 0.592 / 0.622 / 0.607 | Not measured |
 | ONT direct RNA (HG004) | pulsar v0.29.0 | 0.709 / 0.442 / **0.544** | 0.705 / 0.566 / **0.628** | 0.700 / 0.627 / **0.662** |
-| | `minimap2 + bcftools` | 0.611 / 0.479 / 0.537 | 0.609 / 0.593 / 0.601 | 0.593 / 0.669 / 0.629 |
+| | `minimap2 + bcftools` | 0.611 / 0.479 / 0.537 | 0.609 / 0.593 / 0.601 | 0.593 / 0.669 / 0.628 |
 
 - **Recall denominators differ slightly.** Recall is measured where each aligner reaches the given depth, within the
   GIAB high-confidence regions. On 1 million Illumina pairs at `DP >= 4`, this covers about 9,618 sites for pulsar,

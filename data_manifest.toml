@@ -439,8 +439,8 @@ licence = "Public Domain / CC0 1.0 (NIST GIAB Ashkenazim Trio RNA-seq)"
 doi = "10.1038/sdata.2016.25"
 citation = "Zook et al. 2016 Sci Data 3:160025 (NIST GIAB HG002 GM24385 Stanford Illumina PE RNA-seq R2, first 200k reads)"
 
-# GIAB's labels are swapped for two of these files (results/giab_ont_labels.md): "HG002_GM24385" holds HG004 reads and
-# "HG004_GM24143" holds HG002 reads. Ids and paths keep the names of the source files.
+# The labels of two of these files appear swapped (results/giab_ont_labels.md): by genotype, "HG002_GM24385" holds HG004
+# reads and "HG004_GM24143" holds HG002 reads. Ids and paths keep the names of the source files.
 [[files]]
 id = "hg002_gm24385_ont_drna"
 tier = "h9_large"

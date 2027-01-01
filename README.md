@@ -48,9 +48,9 @@ F1 with `(Precision / Recall)` at higher depth, plus `DP >= 4` F1. Bold marks th
 |---|---:|---:|---:|---:|---|
 | PacBio Kinnex (`DP >= 15`) | **0.904** (96.6% / 84.8%) | 0.871 (79.7% / 96.1%) | 0.726 | **0.791** | `minimap2 + bcftools` |
 | Illumina (`DP >= 8`) | **0.621** (55.1% / 71.1%) | 0.607 (59.2% / 62.2%) | 0.483 | **0.494** | `STAR + bcftools` |
-| ONT direct RNA, HG004, v0.29.0 (`DP >= 15`) | **0.662** (70.0% / 62.7%) | 0.629 (59.3% / 66.9%) | **0.544** | 0.537 | `minimap2 + bcftools` |
+| ONT direct RNA, HG004, v0.29.0 (`DP >= 15`) | **0.662** (70.0% / 62.7%) | 0.628 (59.3% / 66.9%) | **0.544** | 0.537 | `minimap2 + bcftools` |
 
-Recall is measured within each aligner's covered regions, so site sets differ slightly. RNA editing lowers Illumina precision for both pipelines. For ONT, pulsar's `RNA_EDIT` calls are left out; `bcftools` has no such filter, and giving it one does not raise its F1. GIAB labels the ONT file HG002, but its reads are from HG004; earlier releases scored it against the wrong truth ([details](results/giab_ont_labels.md)). Kinnex phasing switch error: 0.04% (10/24,211 pairs) vs 1.74% (657/37,676) for `whatshap`.
+Recall is measured within each aligner's covered regions, so site sets differ slightly. RNA editing lowers Illumina precision for both pipelines. For ONT, pulsar's `RNA_EDIT` calls are left out; `bcftools` has no such filter, and giving it one does not raise its F1. GIAB labels the ONT file HG002, but the genotypes of its reads match HG004; earlier releases scored it against the wrong truth ([details](results/giab_ont_labels.md)). Kinnex phasing switch error: 0.04% (10/24,211 pairs) vs 1.74% (657/37,676) for `whatshap`.
 
 ### Simulated data
 
