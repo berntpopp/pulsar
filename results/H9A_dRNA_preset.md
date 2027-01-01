@@ -3,7 +3,8 @@
 - **Cause:** `smoke h9` called ONT direct RNA with the ONT cDNA rules and without base qualities. Since v0.26.0 (`28421d2`)
   the calling rules differ by platform, and a run that names no platform gets the cDNA rules. The harness was not changed.
 - **Verdict:** a harness error, not a regression for `--preset ont-drna`. `H9A` now runs what
-  `pulsar align --preset ont-drna` runs. The gate (precision of at least 80%) still **fails**.
+  `pulsar align --preset ont-drna` runs. The old gate (precision of at least 80%) still
+  **failed**; it was replaced on 2027-01-02, see [The gate](#the-gate).
 - **Protocol:** seed 42, 16 threads. "Old pool": the three files registered up to v0.29.0, one of which (GM24385) holds HG004 reads.
   "New pool": that file replaced by GM24143, which holds HG002 reads; it is now the registered one. 3 x 25,000 reads each.
 
@@ -55,19 +56,27 @@ HG001 cDNA, `719613a` → v0.29.0: 111 / 2,644 → 75 / 500.
 - **cDNA:** the rule is a good trade on real cDNA: F1 +0.13 at `DP >= 4` and +0.10 at `DP >= 15`, but precision falls by
   about 0.24 and 0.22.
 
-## The gate is outdated
+## The gate
 
-It asks for 80% precision at 3% recall, and was tuned on these reads. v0.20.0 passes it on the new pool with 24 true SNVs;
-v0.29.0 fails it with 128. F1 on the new pool went from 0.078 to 0.303. The gate was **not** changed here. Proposal:
+The old limit asked for 80% precision at 3% recall, and was tuned on these reads. v0.20.0 passes it on the new pool with 24
+true SNVs; v0.29.0 fails it with 128, although F1 went from 0.078 to 0.303. Since 2027-01-02 the SNV gate is:
 
-1. SNV F1 at `DP >= 4` and `DP >= 15` at most 0.01 below the last release, on HG001 direct RNA (150,000 reads, not used
-   for tuning).
-2. SNV precision above `minimap2 + bcftools` on the same reads. At `DP >= 4` it is 0.533 against 0.262 on HG001, and
-   0.627 against 0.426 on the new pool.
-3. The limits on phasing stay. The new pool has only 11 phased pairs, just above the minimum of 10.
+| Rule | Limit | v0.30.0 | Verdict |
+| --- | ---: | ---: | --- |
+| HG001, 150,000 reads, not used for tuning: F1 at `DP >= 4`, at most 0.01 below the last release | 0.276 | 0.290 | PASS |
+| HG001, F1 at `DP >= 15`, same rule | 0.401 | 0.420 | PASS |
+| HG001, precision above `minimap2 + bcftools`, `DP >= 4` | 0.262 | 0.533 | PASS |
+| HG001, precision, `DP >= 15` | 0.197 | 0.484 | PASS |
+| New pool (`smoke h9`): precision above `minimap2 + bcftools`, `DP >= 4` | 0.4262 | 0.629 (129 / 76) | PASS |
 
-F1 against `bcftools` is not a good gate on the pool: 0.307 against 0.322 at `DP >= 4` and 0.429 against 0.517 at
-`DP >= 15`, from 33 and 30 true SNVs. On HG001, pulsar leads: 0.286 against 0.211, and 0.411 against 0.233.
+- **Where:** the HG001 rules are in `scripts/cluster/h9a_hg001_gate.py` and are run before each release. The pool rule is in
+  `smoke h9`.
+- **Unchanged:** the limits on true SNVs, recall and phasing, and 80% precision for full data sets. The new pool has only 11
+  phased pairs, just above the minimum of 10.
+- **Limits of this gate:** it was chosen after seeing the v0.29.0 results, so the first PASS is not independent evidence. Each
+  tool is scored in the regions its own alignment covers. The pool rule alone is loose; the HG001 rules catch regressions.
+- **Not in the gate:** F1 against `bcftools` on the pool, 0.307 against 0.322 at `DP >= 4` and 0.429 against 0.517 at
+  `DP >= 15` (v0.29.0). pulsar is behind there, from 33 and 30 true SNVs at `DP >= 15`.
 
 ## Not covered
 
