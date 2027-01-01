@@ -110,8 +110,10 @@ Variants in genes with little or no expression (`DP < 8`) cannot be called relia
 ### Short reads (`--out-vcf`)
 
 - **Indel length:** Only insertions and deletions of 1 to 15 bp are called.
-- **`FILTER=LowGQ`** marks rows with `GQ < 20`: an alternative allele is supported, but the genotype is uncertain. This
-  includes every indel with fewer than 8 informative fragments. Keep only `PASS` rows for a confident call set.
+- **`FILTER=LowGQ`** marks rows with a `GQ` below `--min-gq` (default 20; 12 with `--call-preset sensitive`, 30 with
+  `strict`): an alternative allele is supported, but the genotype is uncertain. This includes every indel with fewer
+  informative fragments than `--min-dp` (default 8). SNVs supported mostly by bases next to clipped ends are marked too,
+  also with a higher `GQ`. `--min-gq 0` turns the filter off. Keep only `PASS` rows for a confident call set.
 - **Heterozygous indels called `1/1`:** Reads that end near an indel cannot tell it from the reference. If most reference
   reads end there, the indel can be called `1/1` with `PASS` (3 of 14,856 heterozygous indels).
 - **SNVs next to an indel:** Reads that end close to an indel can show mismatches instead of a gap. Next to complex or

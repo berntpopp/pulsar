@@ -443,7 +443,12 @@ mod tests {
         let (def_p, strict_p, lr_vcf) = (dir.join("d.vcf"), dir.join("s.vcf"), dir.join("l.vcf"));
         let sr = format!("--fasta {} --single {}", fa.display(), fq.display());
         run(format!("{sr} --out-vcf {}", def_p.display()))?;
-        run(format!("{sr} --out-vcf {} --min-dp 20", strict_p.display()))?;
+        run(format!(
+            "{sr} --out-vcf {} --min-dp 20 --min-gq 35",
+            strict_p.display()
+        ))?;
+        assert!(fs::read_to_string(&def_p)?.contains("\"GQ is below 20: "));
+        assert!(fs::read_to_string(&strict_p)?.contains("\"GQ is below 35: "));
         assert!(fs::read_to_string(&def_p)?.contains("\nchr1\t41\t.\tA\tC\t"));
         assert!(!fs::read_to_string(&strict_p)?.contains("\nchr1\t41\t"));
 

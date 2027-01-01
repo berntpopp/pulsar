@@ -5,6 +5,7 @@ All notable releases of `pulsar` are summarized here. For detailed output-changi
 ## [Unreleased]
 
 - **Input check:** `align` and `bench` refuse a read file that is given twice. R1 given as R2 left no concordant pair, and a repeated file doubled the counts, both without a message.
+- **VCF header (OUTPUT-CHANGING):** the `LowGQ` line of `--out-vcf` names the limit of the run instead of always 20. Files written with the default limit do not change.
 
 ## [0.29.0] — 2026-12-31
 

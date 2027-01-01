@@ -80,7 +80,12 @@ pub(super) fn finish_vcf(
         .map(|c| (c.name.clone(), c.ref_seq.len()))
         .collect();
     stream_text_file(vcf_p, |w| {
-        w(&short_read_vcf_header(&contigs, &bench_sample_name(spec)))?;
+        let min_gq = acc.config().min_gq;
+        w(&short_read_vcf_header(
+            &contigs,
+            &bench_sample_name(spec),
+            min_gq,
+        ))?;
         each_chrom(&mut |recs| {
             // one bounded buffer per slice of rows, not per chromosome
             recs.chunks(16_384).try_for_each(|part| {
