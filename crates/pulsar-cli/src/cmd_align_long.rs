@@ -11,7 +11,7 @@ use pulsar_core::aligner_long::{LongReadAlignment, align_long_read};
 use pulsar_core::aligner_long_cigar::format_long_sam_record_into;
 use pulsar_core::aligner_long_seed::LongSeedIndex;
 use pulsar_core::config::{CallPreset, LongReadPlatform, PulsarConfig, PulsarPreset};
-use pulsar_core::index::rayon::prelude::*;
+use pulsar_core::index::rayon::{join, prelude::*};
 use pulsar_core::phasing::{
     FlatQualBins, NativePhasingReport, phase_long_alignments_store,
     phase_long_alignments_store_with_quals,
@@ -486,24 +486,36 @@ fn format_long_sam_batch(
         .collect()
 }
 
+type SpillBatch = Vec<(Vec<u8>, Vec<u8>)>;
+
+/// The next `len` id/quality records into `batch`, reusing its buffers.
+fn read_spill_batch(r: &mut impl BufRead, batch: &mut SpillBatch, len: usize) -> io::Result<()> {
+    batch.resize_with(len, Default::default);
+    for (id, qual) in batch {
+        next_spill_field(r, id)?;
+        next_spill_field(r, qual)?;
+    }
+    Ok(())
+}
+
+/// Call `on_batch` for each batch of spilled records in input order, reading the next one meanwhile.
 fn for_each_spill_batch(
     spill: &mut File,
     total: usize,
-    mut on_batch: impl FnMut(usize, &[(Vec<u8>, Vec<u8>)]) -> io::Result<()>,
+    mut on_batch: impl FnMut(usize, &[(Vec<u8>, Vec<u8>)]) -> io::Result<()> + Send,
 ) -> io::Result<()> {
     spill.rewind()?;
     let mut r = BufReader::with_capacity(1 << 20, RetryIo::new(&mut *spill));
-    let mut batch: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(LONG_SAM_BATCH);
+    let len_at = |base: usize| LONG_SAM_BATCH.min(total.saturating_sub(base));
+    let (mut batch, mut next) = (SpillBatch::new(), SpillBatch::new());
+    read_spill_batch(&mut r, &mut batch, len_at(0))?;
     for base in (0..total).step_by(LONG_SAM_BATCH) {
-        let len = LONG_SAM_BATCH.min(total - base);
-        if batch.len() < len {
-            batch.resize_with(len, || (Vec::new(), Vec::new()));
-        }
-        for (id, qual) in &mut batch[..len] {
-            next_spill_field(&mut r, id)?;
-            next_spill_field(&mut r, qual)?;
-        }
-        on_batch(base, &batch[..len])?;
+        let (done, read) = join(
+            || on_batch(base, &batch),
+            || read_spill_batch(&mut r, &mut next, len_at(base + LONG_SAM_BATCH)),
+        );
+        done.and(read)?;
+        std::mem::swap(&mut batch, &mut next);
     }
     Ok(())
 }

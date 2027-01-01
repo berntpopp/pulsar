@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::OnceLock;
 
+use pulsar_core::index::rayon::prelude::*;
 use pulsar_core::seq_flat::{FlatSeqStore, ReadSeqs, orient_in_place};
 use pulsar_eval::real_data::EvalError;
 use pulsar_io::retry_io::{RetryIo, retry_read_exact_at};
@@ -25,6 +26,9 @@ pub(crate) struct SpilledReads {
 fn spill_err(e: io::Error) -> EvalError {
     map_file_err(Path::new("read spill file"), e)
 }
+
+/// Bytes that one task of [`SpilledReads::reload`] reads (small in tests, to need several).
+const RELOAD_PART: usize = if cfg!(test) { 2 } else { 16 << 20 };
 
 /// No packed byte is zero, so a zero is a part of the file that was never stored.
 fn read_packed(file: &File, buf: &mut [u8], off: u64) -> io::Result<()> {
@@ -71,7 +75,10 @@ impl SpilledReads {
     pub(crate) fn reload(&mut self) -> Result<(), EvalError> {
         if let Some(file) = self.file.take() {
             let mut packed = vec![0; self.store.taken_bytes()];
-            read_packed(&file, &mut packed, 0).map_err(spill_err)?;
+            let parts = packed.par_chunks_mut(RELOAD_PART).enumerate();
+            parts
+                .try_for_each(|(i, part)| read_packed(&file, part, (i * RELOAD_PART) as u64))
+                .map_err(spill_err)?;
             self.store.restore_packed(packed);
         }
         self.check()
