@@ -301,8 +301,14 @@ The top-level keys are `preset`, `call_preset`, `seed`, and `threads`. Unknown k
 ## Files and safety checks
 
 - **Extra files:** `index` and `align` write the settings and provenance to `<out>.config.toml` and `<out>.prov.json`.
-- **Complete or absent:** Output is written to `<out>.partial` and renamed when it is finished. A failed run leaves an
-  existing file unchanged. A second run with the same output stops with an error.
+- **Complete or absent:** Output is written to `<out>.partial` and renamed when it is finished. A failed run never leaves a
+  half-written file. A second run with the same output stops with an error.
+- **Complete sets:** One run publishes its files one after the other, and `<out>.prov.json` last. If a run stops in
+  between, for example on a full disk, old and new files lie side by side. `<out>.prov.json` is then empty, or missing if
+  there was none before. Use a set of files only if `test -s <out>.prov.json` succeeds, or rerun it. A run that stops before
+  it replaces a file, for example on a damaged FASTQ file, usually leaves the old `<out>.prov.json` as it was. `<out>` is the
+  file given with `-o`, or else the first output file. Rerun with the same outputs: files that only an earlier run wrote are
+  not touched.
 - **Temporary files:** Sorting keeps at most 1 million read pairs in memory and puts the rest on disk, about 0.8 GB per
   million 2×150 bp pairs. By default this is next to the output. Use `--tmp-dir <dir>` to choose another existing, writable
   directory. pulsar never uses `$TMPDIR` by itself.

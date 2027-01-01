@@ -382,6 +382,18 @@ pub fn write_output(out: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
     p.commit()
 }
 
+/// Empty the regular file `out`, if there is one. It is replaced like any output, so its links and
+/// permissions survive, other hard links to the old content keep it, and a full disk does not matter.
+///
+/// # Errors
+/// See [`OutputFile::create`].
+pub fn empty_existing(out: &Path) -> io::Result<()> {
+    if out.is_file() {
+        write_output(out, "")?;
+    }
+    Ok(())
+}
+
 /// A new private read-write scratch file at `path`, already unlinked: the open handle keeps the
 /// data and the kernel frees it however the process ends (error, `SIGKILL`, ...).
 pub fn create_unlinked(path: &Path) -> io::Result<File> {

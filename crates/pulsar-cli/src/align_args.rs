@@ -15,7 +15,7 @@ mod validate;
 
 use self::validate::{bai_output, require_inputs, validate_align_opts};
 pub(crate) use self::validate::{
-    check_cohort_paths, check_run_paths, create_parents, sidecars, validate_run,
+    check_cohort_paths, check_run_paths, create_parents, prov_json, sidecars, validate_run,
 };
 
 /// Most worker threads accepted; a larger number is a typo that would only exhaust the system.
@@ -150,6 +150,7 @@ impl AlignOpts {
             learn_single_fragment: self.learn_single_fragment,
             fusions: self.out_fusions.is_some(),
             tmp_dir: self.config.tmp_dir.clone(),
+            old_provenance: None,
         }
     }
 }

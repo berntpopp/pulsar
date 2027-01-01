@@ -36,6 +36,11 @@ pub(crate) fn sidecars(out: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The provenance file of the output `out`; the last file a run writes.
+pub(crate) fn prov_json(out: &Path) -> Option<PathBuf> {
+    sidecars(out).pop()
+}
+
 /// Optional `.bai` index path if `--write-bai` is active with a file `--out-bam`.
 pub(super) fn bai_output(opts: &AlignOpts) -> Option<PathBuf> {
     opts.write_bai

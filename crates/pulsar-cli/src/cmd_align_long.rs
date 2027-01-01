@@ -33,11 +33,13 @@ use pulsar_io::bam_sort_long::{
 };
 use pulsar_io::fastq::{LongFastqRecord, stream_long_fastq};
 use pulsar_io::ga4gh::{extract_rg_id, extract_rg_sample, format_sam_header_with_rg_and_cl};
-use pulsar_io::partial_file::{PartialFile, create_unlinked, scratch_path_in, write_output};
+use pulsar_io::partial_file::{
+    PartialFile, create_unlinked, empty_existing, scratch_path_in, write_output,
+};
 use pulsar_io::retry_io::RetryIo;
 use pulsar_io::sha_writer::Sha256Writer;
 
-use crate::align_args::AlignOpts;
+use crate::align_args::{AlignOpts, prov_json};
 use crate::cmd_align::{Aligned, map_file_err};
 use crate::cmd_align_fusion::{
     cluster_fusions, finalize_rows_with_tol, format_fusion_tsv, format_supplementary,
@@ -120,6 +122,10 @@ pub(crate) fn execute_long_align(opts: &AlignOpts) -> Result<Aligned, EvalError>
     if pulsar_eval::mem_report::enabled() {
         let held = long_retained_bytes(&reads, &alns);
         pulsar_eval::mem_report::log_rss(&format!("long: after align ({held} B reads+alns)"));
+    }
+    // All reads are read; the fusion table below is the first file to be published.
+    if let Some(p) = opts.sidecar_output().and_then(prov_json) {
+        empty_existing(&p).map_err(|e| map_file_err(&p, e))?;
     }
     let eff_cfg = effective_long_config(opts, reads.len());
     if opts.out_fusions.is_none() {

@@ -69,6 +69,8 @@ pub struct CustomGenomeBenchSpec {
     pub fusions: bool,
     /// Explicit scratch directory for unlinked sort spill files (`--tmp-dir`).
     pub tmp_dir: Option<PathBuf>,
+    /// Provenance of the outputs about to be replaced: emptied before the first one is published.
+    pub old_provenance: Option<PathBuf>,
 }
 
 /// Output metrics from [`run_custom_genome_benchmark`].
