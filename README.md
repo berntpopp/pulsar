@@ -77,9 +77,13 @@ x86-64 (`generic`, `avx2`, `avx512`) and aarch64. If you are unsure which x86-64
 
 ```bash
 git clone https://github.com/berntpopp/pulsar.git && cd pulsar
-cargo build --release -p pulsar-cli
+RUSTFLAGS="-C target-feature=+sse4.2 -C llvm-args=-x86-branches-within-32B-boundaries" \
+  cargo build --release --locked -p pulsar-cli
 # Binary at target/release/pulsar
 ```
+
+These are the flags of the `generic` x86-64 release build. Without them, the program gives the same results but needs more
+CPU time. On aarch64, leave out the `RUSTFLAGS` line.
 
 ## Quick start
 
