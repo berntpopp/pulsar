@@ -4,7 +4,7 @@ All notable releases of `pulsar` are summarized here. For detailed output-changi
 
 ## [Unreleased]
 
-- **Faster BAM output:** the sorted parts of a BAM are merged on all threads, and unmapped records are kept uncompressed on disk. Same output; unmapped `2×150` pairs need about three times the temporary disk space (`0.64 GB` per million pairs).
+- **Faster BAM output:** the sorted parts of a BAM are merged on all threads, and unmapped records are kept uncompressed on disk. Wall time on full HG002: `1016 s -> 937 s` (Illumina, 107M pairs) and `402 s -> 387 s` (ONT direct RNA, 7M reads). Same output; unmapped `2×150` pairs need about three times the temporary disk space (`0.64 GB` per million pairs).
 
 ## [0.29.0] — 2026-12-31
 
