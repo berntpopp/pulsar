@@ -11,9 +11,9 @@ use pulsar_eval::load_or_build_spliced_index_with_vcf_sample;
 use pulsar_eval::real_data::{CustomGenomeBenchSpec, EvalError};
 use pulsar_eval::short_align::{OutputDigests, run_custom_genome_benchmark_with_vcf_config};
 use pulsar_io::error::IoError;
-use pulsar_io::partial_file::{is_device_path, write_output};
+use pulsar_io::partial_file::{empty_existing, is_device_path, write_output};
 
-use crate::align_args::{AlignOpts, IndexOpts, create_parents, ext_of};
+use crate::align_args::{AlignOpts, IndexOpts, create_parents, ext_of, prov_json};
 use crate::cmd_align_fusion::write_sr_fusions;
 use crate::cmd_align_long::execute_long_align;
 use crate::provenance::{
@@ -79,6 +79,10 @@ pub(crate) fn execute_index(opts: &IndexOpts) -> Result<(), EvalError> {
             &loaded.q_txs,
         )
         .map_err(|e| map_file_err(&opts.output, e))?;
+        // After the only data file: until here the old index and its provenance belong together.
+        if let Some(p) = prov_json(&opts.output) {
+            empty_existing(&p).map_err(|e| map_file_err(&p, e))?;
+        }
         let wall_s = t0.elapsed().as_secs_f64();
         let in_pre = pre_digests.and_then(|h| h.join().ok()).unwrap_or_default();
         let out_pre: Vec<DigestEntry> = out_digest
@@ -163,6 +167,7 @@ fn execute_short_align(opts: &AlignOpts) -> Result<Aligned, EvalError> {
     let spec = CustomGenomeBenchSpec {
         align_cfg,
         pg_line: Some(format_sam_pg_line(&opts.config, &args)),
+        old_provenance: opts.sidecar_output().and_then(prov_json),
         ..opts.run_spec()
     };
     let vcf_cfg = ShortVcfConfig::from(opts.config.short_vcf);
@@ -443,7 +448,12 @@ mod tests {
         let (def_p, strict_p, lr_vcf) = (dir.join("d.vcf"), dir.join("s.vcf"), dir.join("l.vcf"));
         let sr = format!("--fasta {} --single {}", fa.display(), fq.display());
         run(format!("{sr} --out-vcf {}", def_p.display()))?;
-        run(format!("{sr} --out-vcf {} --min-dp 20", strict_p.display()))?;
+        run(format!(
+            "{sr} --out-vcf {} --min-dp 20 --min-gq 35",
+            strict_p.display()
+        ))?;
+        assert!(fs::read_to_string(&def_p)?.contains("\"GQ is below 20: "));
+        assert!(fs::read_to_string(&strict_p)?.contains("\"GQ is below 35: "));
         assert!(fs::read_to_string(&def_p)?.contains("\nchr1\t41\t.\tA\tC\t"));
         assert!(!fs::read_to_string(&strict_p)?.contains("\nchr1\t41\t"));
 

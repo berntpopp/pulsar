@@ -79,9 +79,13 @@ on aarch64 and 2.34 on x86-64, where it prints a harmless `weak version` notice 
 
 ```bash
 git clone https://github.com/berntpopp/pulsar.git && cd pulsar
-cargo build --release -p pulsar-cli
+RUSTFLAGS="-C target-feature=+sse4.2 -C llvm-args=-x86-branches-within-32B-boundaries" \
+  cargo build --release --locked -p pulsar-cli
 # Binary at target/release/pulsar
 ```
+
+The flags save CPU time on some Intel processors (measured on Cascade Lake) and do not change the results. On aarch64, leave
+out the `RUSTFLAGS` line.
 
 ## Quick start
 
@@ -122,6 +126,12 @@ Pass one table per sample. Both commands need at least 25 samples by default. Th
 pulsar splice-screen -o splicing.tsv s1=s1.fraser.tsv s2=s2.fraser.tsv ...
 pulsar outrider -o expression.tsv s1=s1.counts.tsv s2=s2.counts.tsv ...
 ```
+
+## Use with other tools
+
+Many tools read pulsar's BAM files and tables, among them featureCounts, FRASER, rMATS, and GATK. **Arriba and STAR-Fusion do
+not work with them: Arriba reports 0 fusions and gives no error.** Use `--out-fusions` instead. The command-line guide lists
+[which tools were tested](docs/cli-guide.md#using-the-output-with-other-tools).
 
 ## Known limits
 

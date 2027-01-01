@@ -152,6 +152,60 @@ fn a_rerun_keeps_the_permissions_of_an_existing_output() -> io::Result<()> {
     Ok(())
 }
 
+/// The old provenance does not outlive the first new output, so a run that stops half way is not
+/// taken for a complete one. Until then, and behind links, nothing of the old result is lost.
+#[test]
+fn a_half_published_rerun_leaves_an_empty_provenance() -> io::Result<()> {
+    let t = Tmp::new("half")?;
+    let more = fs::read_to_string(t.p("r1.fq"))? + &read(3, &genome(1)[7..87]);
+    fs::write(t.p("more.fq"), more)?;
+    let long = "align -t 1 --fasta ref.fa --preset hifi --long r1.fq -o o.sam";
+    let index = "index -t 1 --fasta ref.fa -o o.sam";
+    for (good, early, half) in [
+        (
+            format!("{SR} -o o.sam"),
+            format!("{FAILS} -o o.sam"),
+            format!("{SR} -o o.sam --out-qc /dev/full"),
+        ),
+        (
+            long.to_owned(),
+            format!("{long} --long none.fq"),
+            format!("{long} --out-fraser f.tsv --out-qc /dev/full"),
+        ),
+        (
+            index.to_owned(),
+            format!("{index} --gtf none.gtf"),
+            index.to_owned(),
+        ),
+    ] {
+        let prov = || fs::read_to_string(t.p("o.sam.prov.json"));
+        for name in ["o.sam.prov.json", "o.sam.config.toml", "real", "backup"] {
+            let _ = fs::remove_file(t.p(name));
+        }
+        symlink("real", t.p("o.sam.prov.json"))?;
+        let (code, err) = t.run(&good)?;
+        assert_eq!(code, Some(0), "{err}");
+        fs::set_permissions(t.p("real"), fs::Permissions::from_mode(0o600))?;
+        fs::hard_link(t.p("real"), t.p("backup"))?;
+        let old = prov()?;
+        assert!(old.contains("sha256"));
+        let (code, err) = t.run(&early)?;
+        assert_eq!(code, Some(1), "{err}");
+        assert_eq!(prov()?, old, "{early}: nothing was replaced");
+        if good == index {
+            fs::remove_file(t.p("o.sam.config.toml"))?;
+            symlink("/dev/full", t.p("o.sam.config.toml"))?;
+        }
+        let (code, err) = t.run(&half)?;
+        assert_eq!(code, Some(1), "{half}: {err}");
+        assert_eq!(prov()?, "", "{half}");
+        assert!(fs::symlink_metadata(t.p("o.sam.prov.json"))?.is_symlink());
+        assert_eq!(t.mode("real")?, 0o600);
+        assert_eq!(fs::read_to_string(t.p("backup"))?, old);
+    }
+    Ok(())
+}
+
 /// IO-R2: an output file that is bind-mounted (`docker -v file:file`) gets the result, and keeps the
 /// old one if the run fails.
 #[test]

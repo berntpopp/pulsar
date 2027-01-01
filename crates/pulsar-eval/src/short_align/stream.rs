@@ -13,6 +13,7 @@ use pulsar_core::quant::{GeneQuantIndex, GeneQuantRecord};
 use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::short_vcf::{ShortReadVcfAccumulator, ShortVcfConfig};
 use pulsar_io::error::IoError;
+use pulsar_io::partial_file::empty_existing;
 use rayon::prelude::*;
 
 use super::CustomGenomeBenchSpec;
@@ -23,6 +24,7 @@ use crate::real_data::EvalError;
 use crate::sr_fusion::SrFusionEvidence;
 use crate::{
     FastqPair, for_each_paired_fastq_chunk_with_ids, for_each_single_fastq_chunk_with_ids,
+    io_file_err,
 };
 
 type StreamAccumulators = (
@@ -352,6 +354,9 @@ pub(super) fn stream_align_and_write_outputs(
     vcf_pending = sink.record(index, &mut prev.0, &prev.1)?;
     merge_vcf_shards(&mut vcf, &mut vcf_pending);
     check_two_pass_counts(spec, pass1_frags, n_frags)?;
+    if let Some(p) = &spec.old_provenance {
+        empty_existing(p).map_err(|e| io_file_err(p, e))?;
+    }
     let digests = sink.writers.finish(spec)?;
     let genotyped = match vcf {
         Some(v) => finish_vcf(spec, index, &v, ase_calls)?,

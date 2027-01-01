@@ -5,6 +5,10 @@ All notable releases of `pulsar` are summarized here. For detailed output-changi
 ## [Unreleased]
 
 - **Release binaries** now need only glibc 2.28 (RHEL/Rocky 8, Debian 10, Ubuntu 20.04) instead of 2.34 (x86-64) or 2.39 (aarch64), and no longer print `weak version GLIBC_2.39 not found` on older systems. On Intel Skylake to Cascade Lake, the `generic` build uses `4-6%` less CPU than in v0.29.0 (`1M` Illumina pairs, `500k` Kinnex and ONT direct RNA reads; same output).
+- **Input check:** `align` and `bench` refuse a read file that is given twice. R1 given as R2 left no concordant pair, and a repeated file doubled the counts, both without a message.
+- **Incomplete sets:** a rerun that fails while it replaces its files leaves an empty `<out>.prov.json`. Before, the old one stayed next to a mix of old and new files. See the [command-line guide](docs/cli-guide.md#files-and-safety-checks).
+- **VCF header (OUTPUT-CHANGING):** the `LowGQ` line of `--out-vcf` names the limit of the run instead of always 20. Files written with the default limit do not change.
+- **Help:** `--help` lists every option of each command, among them `--out-sj`, `--tmp-dir`, `--gene-panel` and `--samplesheet` (`#426`).
 
 ## [0.29.0] — 2026-12-31
 

@@ -2,7 +2,7 @@
 
 [← Documentation index](README.md)
 
-This guide describes pulsar v0.28.0. For installation and first examples, see the [README](../README.md).
+This guide describes pulsar v0.29.0 and the unreleased changes on `main`. For installation and first examples, see the [README](../README.md).
 
 - [`pulsar index`](#pulsar-index)
 - [`pulsar align`](#pulsar-align)
@@ -10,11 +10,10 @@ This guide describes pulsar v0.28.0. For installation and first examples, see th
 - [`pulsar outrider`](#pulsar-outrider)
 - [Configuration](#configuration)
 - [Files and safety checks](#files-and-safety-checks)
+- [Using the output with other tools](#using-the-output-with-other-tools)
 - [Other commands and exit codes](#other-commands-and-exit-codes)
 
-`pulsar <command> --help` prints a short usage line. In v0.28.0 it does not list `--out-sj`, `--include-zero-genes`,
-`--tmp-dir`, `--gene-panel`, `--samplesheet`, `--allow-mixed-protocol`, or `--panel` for `outrider`. All of them work as
-described here.
+`pulsar <command> --help` prints a short usage line with all options.
 
 ## `pulsar index`
 
@@ -301,8 +300,15 @@ The top-level keys are `preset`, `call_preset`, `seed`, and `threads`. Unknown k
 ## Files and safety checks
 
 - **Extra files:** `index` and `align` write the settings and provenance to `<out>.config.toml` and `<out>.prov.json`.
-- **Complete or absent:** Output is written to `<out>.partial` and renamed when it is finished. A failed run leaves an
-  existing file unchanged. A second run with the same output stops with an error.
+- **Complete or absent:** Output is written to `<out>.partial` and renamed when it is finished. A failed run never leaves a
+  half-written file. A second run with the same output stops with an error.
+- **Complete sets:** One run publishes its files one after the other, and `<out>.prov.json` last. If a run stops in
+  between, for example on a full disk, old and new files lie side by side. `<out>.prov.json` is then empty, or missing if
+  there was none before. Use a set of files only if `test -s <out>.prov.json` succeeds, or rerun it. A run that stops before
+  it replaces a file, for example on a damaged FASTQ file, usually leaves the old `<out>.prov.json` as it was. If
+  the disk is full while the first file is written, `<out>.prov.json` can be empty although all old files are intact.
+  `<out>` is the file given with `-o`, or else the first output file. Rerun with the same outputs: files that only an
+  earlier run wrote are not touched.
 - **Temporary files:** Sorting keeps at most 1 million read pairs in memory and puts the rest on disk, about 0.8 GB per
   million 2×150 bp pairs. By default this is next to the output. Use `--tmp-dir <dir>` to choose another existing, writable
   directory. pulsar never uses `$TMPDIR` by itself.
@@ -317,9 +323,40 @@ The top-level keys are `preset`, `call_preset`, `seed`, and `threads`. Unknown k
 pulsar refuses:
 
 - an output path that is also an input or another output, also through links
+- a read file given twice, for example as R1 and R2, also through links; a copy of the file is not noticed
 - a FASTA with empty or repeated contigs, a GTF without exons, or a damaged `.gz` file
 - compressed SAM output (`-o x.sam.gz`)
 - paths that are not valid UTF-8
+
+## Using the output with other tools
+
+**Do not search for fusions in a pulsar BAM with Arriba or STAR-Fusion.** They need the chimeric records or the
+`Chimeric.out.junction` file of STAR, which pulsar does not write. Arriba gives no error: it finishes with exit code 0 and
+reports 0 fusions. It also missed the BCR::ABL1 fusion in its own test reads, which `--out-fusions` finds. Use
+[`--out-fusions`](#fusions), or align with STAR for these tools.
+
+The table shows what was run with the files of v0.29.0: one unstranded human sample (HG002, 1 million pairs, GRCh38, GENCODE
+46; 100,000 Kinnex reads for IsoQuant). "Works" means that the tool reads the file and gives a result. Counts and alignments
+still [differ from those of STAR](intended-divergences.md#differences-from-other-tools).
+
+| Tool | pulsar file | Result |
+| --- | --- | --- |
+| featureCounts, HTSeq | BAM | Works |
+| FRASER 2.6.1 | BAM | Works |
+| OUTRIDER | `--out-counts` | Works |
+| regtools, LeafCutter, RSeQC, Picard | BAM | Works |
+| rMATS | BAM | Works, but leaves out 156,430 reads as `NOT_PAIRED` (none with STAR) |
+| GATK `SplitNCigarReads`, `HaplotypeCaller` | BAM | Works; tested on chr22 |
+| IsoQuant | Long-read BAM | Works; tested on chr22 |
+| STAR, as `--sjdbFileChrStartEnd` | `--out-sj` | Works |
+| Arriba 2.5.1 | BAM | **Reports 0 fusions without an error** |
+| STAR-Fusion | None | Not run; its input `Chimeric.out.junction` is not written |
+| Filters for `MAPQ` 255, such as `samtools view -q 255` | BAM | **Keep no reads**: unique reads have a `MAPQ` of up to 60 |
+| MultiQC | `--out-qc` and the other files | Finds nothing: there is no `Log.final.out` |
+| Salmon with alignments | BAM | Stops with an error: it needs alignments to transcripts |
+| Outrigger | BAM | Crashes on unmapped reads; `--out-sj` works with old versions of Python and pandas |
+
+Not tested: DROP, nf-core pipelines, kallisto, and ONT reads.
 
 ## Other commands and exit codes
 
