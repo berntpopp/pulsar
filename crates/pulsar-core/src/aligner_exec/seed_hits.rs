@@ -108,6 +108,7 @@ mod tests {
     use super::*;
     use crate::aligner::*;
     use crate::aligner_verify::{top_genomic_diagonals, top_virtual_diagonals};
+    use crate::realign::SplicedLocusTemplate;
     use crate::seq::mix64;
     use crate::splicing::SpliceStrand;
 
@@ -145,5 +146,27 @@ mod tests {
         let mut v: Vec<_> = (0..40i32).map(|i| (0, i * 30, 0)).collect();
         v.extend([(7, 120, 10), (7, 120, 50)]);
         assert_eq!(top_virtual_diagonals(&v, &[], 100).0[0], (7, 120, 120, 10));
+    }
+
+    /// Two isoforms agree up to base 100. A read with a deletion lies on a second diagonal behind
+    /// it, and only there crosses the junction that differs: both isoforms must be tried.
+    #[test]
+    fn isoforms_that_differ_after_a_deletion_are_two_candidates() {
+        let seg = |tpl_offset, genomic_start| TemplateExonSeg {
+            tpl_offset,
+            genomic_start,
+            len: 100,
+        };
+        let windows = [2_000, 3_000].map(|exon2| VirtualTranscriptWindow {
+            chrom_id: 0,
+            strand: SpliceStrand::Forward,
+            template: SplicedLocusTemplate::from_ref_alt_ascii(&[b'A'; 200], &[b'A'; 200]),
+            segments: vec![seg(0, 1_000), seg(100, exon2)],
+        });
+        let n_cands = |diag2| {
+            let hits = [(0, 0, 0), (0, diag2, 70), (1, 0, 0), (1, diag2, 70)];
+            top_virtual_diagonals(&hits, &windows, 100).1
+        };
+        assert_eq!((n_cands(0), n_cands(10)), (1, 2));
     }
 }
