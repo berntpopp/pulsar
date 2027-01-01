@@ -81,6 +81,10 @@ struct AlignScratch {
     g_hits: Vec<(u8, u16, u32)>,
     v_hits: Vec<(u32, i32, u16)>,
     opp_hits: Vec<(u16, u16, u32)>,
+    /// Seeds with a hit on the read's own strand / on the opposite one. An exact copy on the other
+    /// strand has every seed there, however many isoform windows either copy has.
+    fwd_seeds: u16,
+    opp_seeds: u16,
     /// A seed was dropped as a > `MAX_SEED_OCCURRENCES`-copy repeat: the candidate loci may miss
     /// the read's source copy.
     repeat_capped: bool,
@@ -495,7 +499,8 @@ fn align_single_mate(
     collect_seed_hits(index, first_read, scratch);
     let mut tr = try_align_oriented(index, first_read, (prefer_rc, 1, mate_anchor), cfg, scratch);
     let dom = scratch.g_hits.len().max(scratch.v_hits.len());
-    if (scratch.opp_hits.len() < dom
+    if (scratch.opp_seeds < scratch.fwd_seeds
+        && scratch.opp_hits.len() < dom
         && tr
             .best
             .as_ref()
@@ -532,7 +537,7 @@ fn try_align_oriented(
     // Exact, unclipped placement known on this strand: worse ones are never kept. One on the other
     // strand does not count: `far_rescue` can still turn a worse one here into an exact tie.
     let is_exact = |b: &MateAlignment| b.edit_distance == 0 && b.soft_clipped == 0;
-    let (v_cands, n_v) = top_virtual_diagonals(&scratch.v_hits);
+    let (v_cands, n_v) = top_virtual_diagonals(&scratch.v_hits, &index.virtual_windows, read.len);
     for &(wid, d1, d2, ar) in &v_cands[..n_v] {
         let exact = tr.best.as_ref().is_some_and(is_exact);
         if let Some(mut c) =

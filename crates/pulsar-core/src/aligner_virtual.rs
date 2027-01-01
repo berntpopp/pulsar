@@ -620,6 +620,36 @@ fn project_segments(
     (n > 0).then_some(())
 }
 
+/// Whether a read of `read_len` bases lies on the same genomic bases on two windows (window, diagonal).
+pub(crate) fn same_window_bases(
+    windows: &[VirtualTranscriptWindow],
+    read_len: u8,
+    a: (u32, i64),
+    b: (u32, i64),
+) -> bool {
+    let len = i64::from(read_len);
+    let on_window = |(wid, diag): (u32, i64)| {
+        let win = windows.get(wid as usize)?;
+        (diag >= 0 && diag + len <= i64::from(win.template.len)).then_some((win, diag))
+    };
+    let (Some(a), Some(b)) = (on_window(a), on_window(b)) else {
+        return false;
+    };
+    a.0.chrom_id == b.0.chrom_id && read_blocks(a, len).eq(read_blocks(b, len))
+}
+
+/// `(read start, genome start, length)` of each block of a read of `len` bases on a window.
+fn read_blocks(
+    (win, diag): (&VirtualTranscriptWindow, i64),
+    len: i64,
+) -> impl Iterator<Item = (i64, i64, i64)> {
+    win.segments.iter().filter_map(move |seg| {
+        let at = i64::from(seg.tpl_offset) - diag;
+        let (lo, hi) = (at.max(0), (at + i64::from(seg.len)).min(len));
+        (lo < hi).then(|| (lo, i64::from(seg.genomic_start) + lo - at, hi - lo))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
