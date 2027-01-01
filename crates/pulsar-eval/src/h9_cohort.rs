@@ -5,10 +5,11 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use pulsar_core::aligner::{AlignConfig, VariantSplicedIndex, align_long_batch_with_phasing};
+use pulsar_core::aligner_long_seed::LongSeedIndex;
 use pulsar_core::phasing::PhasingConfig;
 use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::splicing::{Fraser2JaccardRow, Fraser2OutlierConfig, drop_unsplit_junctions};
-use pulsar_io::fastq::read_long_fastq;
+use pulsar_io::fastq::{LongFastqRecord, read_long_fastq};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -24,11 +25,14 @@ use crate::h9_shard::{
     use_shard_cache_env, write_h9_outliers_tsv,
 };
 use crate::long_read::{load_bench_contigs, load_mapped_gtf};
+use crate::phasing_eval::align_ont_drna;
 use crate::real_data::{EvalError, align_pairs, check_exists};
 use crate::smoke::SmokeScale;
 
+/// The three ONT direct RNA files that hold `HG002` reads. Two file names appear swapped: by
+/// genotype, "`HG002_GM24385`" is `HG004` and "`HG004_GM24143`" is `HG002` (`results/giab_ont_labels.md`).
 const HG002_ONT_FILES: [&str; 3] = [
-    "HG002_GM24385_ONT_dRNA.fastq.gz",
+    "HG004_GM24143_ONT_dRNA.fastq.gz",
     "HG002_GM26105_ONT_dRNA.fastq.gz",
     "HG002_GM27730_ONT_dRNA.fastq.gz",
 ];
@@ -264,7 +268,9 @@ pub fn run_h9_large_cohort_validation(
     let n_tx = txs.len();
 
     let t_idx = Instant::now();
-    let index = VariantSplicedIndex::try_build_owned_with_mode(contigs, &[], &txs, false)?;
+    let mut index = VariantSplicedIndex::try_build_owned_with_mode(contigs, &[], &txs, false)?;
+    let dense = LongSeedIndex::build(&index, &txs);
+    index.long_seeds = (!dense.is_empty()).then_some(dense);
     let idx_ms = t_idx.elapsed().as_secs_f64() * 1_000.0;
     drop(txs);
     let idx_mbps = (genome_bp as f64 / 1_000_000.0) / (idx_ms / 1_000.0).max(1e-9);
@@ -322,18 +328,17 @@ fn resolve_h9_ref_paths(
 fn load_hg002_ont_reads(
     h9_dir: &Path,
     max_long: Option<usize>,
-) -> Result<(usize, Vec<Vec<u8>>), EvalError> {
-    let paths: Vec<_> = HG002_ONT_FILES
-        .iter()
-        .map(|f| h9_dir.join(f))
-        .filter(|p| p.exists())
-        .collect();
+) -> Result<(usize, Vec<LongFastqRecord>), EvalError> {
+    let mut paths = HG002_ONT_FILES.map(|f| h9_dir.join(f)).to_vec();
+    if max_long.is_none() {
+        paths.iter().try_for_each(|p| check_exists(p))?;
+    }
+    paths.retain(|p| p.exists());
     let chunks = paths
         .par_iter()
         .map(|p| read_long_fastq(p, max_long))
         .collect::<Result<Vec<_>, _>>()?;
-    let seqs = chunks.into_iter().flatten().map(|r| r.seq).collect();
-    Ok((paths.len(), seqs))
+    Ok((paths.len(), chunks.into_iter().flatten().collect()))
 }
 
 fn run_h9a_hg002_giab(
@@ -343,11 +348,10 @@ fn run_h9a_hg002_giab(
     (contig_meta, cname_map): (&[(String, usize)], &FxHashMap<String, u8>),
     max_long: Option<usize>,
 ) -> Result<GiabHg002TruthMetrics, EvalError> {
-    let (reps, seqs) = load_hg002_ont_reads(h9_dir, max_long)?;
-    let total_bases: usize = seqs.iter().map(Vec::len).sum();
+    let (reps, reads) = load_hg002_ont_reads(h9_dir, max_long)?;
+    let (n_reads, total_bases) = (reads.len(), reads.iter().map(|r| r.seq.len()).sum());
     let t0 = Instant::now();
-    let (acfg, pcfg) = (AlignConfig::default(), PhasingConfig::default());
-    let (summary, ph) = align_long_batch_with_phasing(index, &seqs, &acfg, &pcfg);
+    let (summary, ph) = align_ont_drna(index, reads);
     let align_ms = t0.elapsed().as_secs_f64() * 1_000.0;
     let rna_spans = if ph.exonic_spans.is_empty() {
         summary
@@ -383,7 +387,7 @@ fn run_h9a_hg002_giab(
         run_whatshap_compare(&truth_vcf, &query_vcf, &raw_dir.join("HG002_whatshap.tsv"))?;
     let oracles = (happy_res.as_ref(), whatshap_res.as_ref());
     let dp_bases = (callable.dp4_bases, callable.dp10_bases);
-    let counts = (reps, seqs.len(), total_bases);
+    let counts = (reps, n_reads, total_bases);
     let align_stats = (
         summary.mapped_fragments,
         summary.spliced_fragments,
@@ -679,4 +683,13 @@ fn assemble_h9_report(
         fraser2_significant_outliers,
         pass,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn full_h9a_run_needs_all_three_ont_files() {
+    let dir = Path::new("no-such-h9-dir");
+    let full = load_hg002_ont_reads(dir, None);
+    assert!(matches!(full, Err(EvalError::MissingData(p)) if p.contains(HG002_ONT_FILES[0])));
+    assert!(matches!(load_hg002_ont_reads(dir, Some(128)), Ok((0, _))));
 }

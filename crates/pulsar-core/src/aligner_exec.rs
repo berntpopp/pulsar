@@ -18,7 +18,7 @@ use crate::aligner_verify::{
 };
 use crate::aligner_virtual::verify_virtual_candidate;
 use crate::index::PulsarHashRecord;
-use crate::junction_learn::{pool_paralog_rows, supports_junction_with_config};
+use crate::junction_learn::supports_junction_with_config;
 use crate::qc::FragmentReads;
 use crate::quant::{AssignedLocus, GeneFragmentCounts, GeneQuantIndex, GeneQuantRecord};
 use crate::quant_diff::finalize_vcf_variant_calls;
@@ -81,6 +81,10 @@ struct AlignScratch {
     g_hits: Vec<(u8, u16, u32)>,
     v_hits: Vec<(u32, i32, u16)>,
     opp_hits: Vec<(u16, u16, u32)>,
+    /// Seeds with a hit on the read's own strand / on the opposite one. An exact copy on the other
+    /// strand has every seed there, however many isoform windows either copy has.
+    fwd_seeds: u16,
+    opp_seeds: u16,
     /// A seed was dropped as a > `MAX_SEED_OCCURRENCES`-copy repeat: the candidate loci may miss
     /// the read's source copy.
     repeat_capped: bool,
@@ -136,6 +140,12 @@ impl PairedStreamState {
         let mut st = Self::new(cfg);
         st.3 = Some((quant, GeneFragmentCounts::default()));
         st
+    }
+
+    /// The gene models of [`Self::with_gene_quant`].
+    #[must_use]
+    pub fn gene_index(&self) -> Option<&GeneQuantIndex> {
+        self.3.as_ref().map(|(quant, _)| quant)
     }
 
     /// Enable side-map `max_overhang` tracking and raw `SJ.out.tab` capture (`--out-sj`).
@@ -311,10 +321,7 @@ fn finalize_summary(
     (out.jaccard_rows, out.outrigger_events) = rayon::join(
         || {
             let keys = annotated_intron_keys(index, &tensor);
-            let mut rows =
-                compute_fraser2_jaccard_with_keys(&tensor, cfg.jaccard_pseudocount, &keys, 1);
-            pool_paralog_rows(&index.chroms, &mut rows, cfg.jaccard_pseudocount);
-            rows
+            compute_fraser2_jaccard_with_keys(&tensor, cfg.jaccard_pseudocount, &keys, 1)
         },
         || extract_outrigger_se_mxe(&tensor, 5_000),
     );
@@ -415,32 +422,38 @@ fn record_fragment_into_shard(
     shard.observe_raw(chrom_id, hap, &spans[..s_cnt], &juncs[..j_cnt]);
     // `--count-multimappers unique` (#368): an `NH > 1` fragment keeps its splice/ASE evidence and
     // stats but gets no locus, so `--out-counts` (and the mean fragment length) skip it.
-    // One uniquely placed mate of a proper pair fixes the locus of the fragment.
-    let has_many_loci = match *mates {
-        (Some(a), Some(b)) if a.concordant == Some(true) => a.nh > 1 && b.nh > 1,
-        (a, b) => [a, b].into_iter().flatten().any(|m| m.nh > 1),
-    };
-    if cfg.count_unique_only && has_many_loci {
+    if cfg.count_unique_only && has_many_loci(*mates) {
         return None;
     }
-    // `mates` is positional `(read1, read2)`; a lone read 2 of an FR pair has read 1 opposite it.
-    let read1_rc = mates
-        .0
-        .map_or(mates.1.is_some_and(|m2| !m2.is_rc), |m1| m1.is_rc);
     Some(FragmentLocus {
         chrom_id,
         start,
         end,
         edit_distance: best_ed,
         is_spliced: j_cnt > 0,
-        strand: cfg.library_strand.transcript_strand(read1_rc),
+        strand: cfg.library_strand.transcript_strand(read1_is_rc(*mates)),
     })
+}
+
+/// Whether the merged `mates` fit several loci. One uniquely placed mate of a proper pair fixes the
+/// locus of the fragment.
+pub(crate) fn has_many_loci(mates: (Option<&MateAlignment>, Option<&MateAlignment>)) -> bool {
+    match mates {
+        (Some(a), Some(b)) if a.concordant == Some(true) => a.nh > 1 && b.nh > 1,
+        (a, b) => [a, b].into_iter().flatten().any(|m| m.nh > 1),
+    }
+}
+
+/// Whether read 1 aligned reverse-complemented. `mates` is positional `(read1, read2)`; a lone read 2
+/// of an FR pair has read 1 opposite it.
+pub(crate) fn read1_is_rc(mates: (Option<&MateAlignment>, Option<&MateAlignment>)) -> bool {
+    (mates.0).map_or(mates.1.is_some_and(|m2| !m2.is_rc), |m1| m1.is_rc)
 }
 
 /// Select which mate alignments contribute to the inline splice tensor and ASE counts.
 /// Concordant proper pairs merge both `(m1, m2)`; discordant pairs contribute only the lower-edit mate
 /// to prevent chimeric double-counting in `SpliceTensorShard`, while [`align_pair_mates`] returns both for SAM/BAM.
-fn select_mates_to_merge<'a>(
+pub(crate) fn select_mates_to_merge<'a>(
     m1: Option<&'a MateAlignment>,
     m2: Option<&'a MateAlignment>,
     cfg: &AlignConfig,
@@ -486,7 +499,8 @@ fn align_single_mate(
     collect_seed_hits(index, first_read, scratch);
     let mut tr = try_align_oriented(index, first_read, (prefer_rc, 1, mate_anchor), cfg, scratch);
     let dom = scratch.g_hits.len().max(scratch.v_hits.len());
-    if (scratch.opp_hits.len() < dom
+    if (scratch.opp_seeds < scratch.fwd_seeds
+        && scratch.opp_hits.len() < dom
         && tr
             .best
             .as_ref()
@@ -520,9 +534,15 @@ fn try_align_oriented(
     if scratch.v_hits.is_empty() && scratch.g_hits.is_empty() {
         return tr;
     }
-    let (v_cands, n_v) = top_virtual_diagonals(&scratch.v_hits);
+    // Exact, unclipped placement known on this strand: worse ones are never kept. One on the other
+    // strand does not count: `far_rescue` can still turn a worse one here into an exact tie.
+    let is_exact = |b: &MateAlignment| b.edit_distance == 0 && b.soft_clipped == 0;
+    let (v_cands, n_v) = top_virtual_diagonals(&scratch.v_hits, &index.virtual_windows, read.len);
     for &(wid, d1, d2, ar) in &v_cands[..n_v] {
-        if let Some(mut c) = verify_virtual_candidate(index, read, (wid, d1, d2, ar, is_rc), cfg) {
+        let exact = tr.best.as_ref().is_some_and(is_exact);
+        if let Some(mut c) =
+            verify_virtual_candidate(index, read, (wid, d1, d2, ar, is_rc), exact, cfg)
+        {
             price_shift(index, read, &mut c);
             tr.observe(c, anchor, cfg);
         }
@@ -540,6 +560,8 @@ fn try_align_oriented(
         let gc = GenomicCand {
             pair_sites: !scratch.repeat_capped,
             partner_bound: mate_partner_bound(anchor, &gc, read.len, cfg),
+            // A worse candidate can still set `strong_multi_seed`, so that has to be set already.
+            exact_only: strong_multi_seed && tr.best.as_ref().is_some_and(is_exact),
             ..gc
         };
         if !is_redundant_exon_diag(tr.best.as_ref(), &gc)

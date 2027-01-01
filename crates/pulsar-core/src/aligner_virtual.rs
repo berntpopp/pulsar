@@ -76,6 +76,7 @@ pub(crate) fn verify_virtual_candidate(
     index: &VariantSplicedIndex,
     read: &PackedRead2Bit,
     cand: (u32, i32, i32, u16, bool),
+    exact_only: bool,
     cfg: &AlignConfig,
 ) -> Option<MateAlignment> {
     let (win_id, diag, diag2, anchor_r, is_rc) = cand;
@@ -98,6 +99,9 @@ pub(crate) fn verify_virtual_candidate(
     let full_ok = on_template && cap_blocks(&win.segments, diag, (0, m)) == (0, m);
     if full_ok && is_fast_tier0_hit(err_words, total_errs, m, cfg.fast_subs_for_len(read.len)) {
         return build_ungapped(&ctx, diag, ((0, m), (0, m)), &words);
+    }
+    if exact_only {
+        return None;
     }
     let mut best: Option<MateAlignment> = None;
     let non_lq = count_range_ones(&read.hq_mask, 0, m);
@@ -614,6 +618,36 @@ fn project_segments(
     mate.span_cnt = u8::try_from(n).ok()?;
     mate.junc_cnt = u8::try_from(j).ok()?;
     (n > 0).then_some(())
+}
+
+/// Whether a read of `read_len` bases lies on the same genomic bases on two windows (window, diagonal).
+pub(crate) fn same_window_bases(
+    windows: &[VirtualTranscriptWindow],
+    read_len: u8,
+    a: (u32, i64),
+    b: (u32, i64),
+) -> bool {
+    let len = i64::from(read_len);
+    let on_window = |(wid, diag): (u32, i64)| {
+        let win = windows.get(wid as usize)?;
+        (diag >= 0 && diag + len <= i64::from(win.template.len)).then_some((win, diag))
+    };
+    let (Some(a), Some(b)) = (on_window(a), on_window(b)) else {
+        return false;
+    };
+    a.0.chrom_id == b.0.chrom_id && read_blocks(a, len).eq(read_blocks(b, len))
+}
+
+/// `(read start, genome start, length)` of each block of a read of `len` bases on a window.
+fn read_blocks(
+    (win, diag): (&VirtualTranscriptWindow, i64),
+    len: i64,
+) -> impl Iterator<Item = (i64, i64, i64)> {
+    win.segments.iter().filter_map(move |seg| {
+        let at = i64::from(seg.tpl_offset) - diag;
+        let (lo, hi) = (at.max(0), (at + i64::from(seg.len)).min(len));
+        (lo < hi).then(|| (lo, i64::from(seg.genomic_start) + lo - at, hi - lo))
+    })
 }
 
 #[cfg(test)]

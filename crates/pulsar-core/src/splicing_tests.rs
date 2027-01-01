@@ -162,7 +162,7 @@ fn nh2_novel_smn1_e3_skip_and_i4_cryptic_enter_fraser_as_ambiguous() {
 }
 
 #[test]
-fn finalize_summary_pools_smn_i5_without_merging_exon7_i6_or_i7() {
+fn summary_keeps_smn_copies_apart_and_marks_i5_ambiguous() {
     let fx = build_smn_fixture();
     let smn1_mrna = splice_seq(&fx.chr5, &fx.smn1_ex);
     let smn2_mrna = splice_seq(&fx.chr5, &fx.smn2_ex);
@@ -190,14 +190,11 @@ fn finalize_summary_pools_smn_i5_without_merging_exon7_i6_or_i7() {
     };
     let get = |k| rows.iter().find(|r| r.key == k);
 
-    // I5: SMN2_I5 mate-rescued reads must be pooled into canonical SMN1_I5.
-    let smn1_i5 = get(key_of(&fx.smn1_ex, 4)).expect("pooled SMN1_I5");
-    assert!(
-        get(key_of(&fx.smn2_ex, 4)).is_none(),
-        "SMN2_I5 must be pooled into SMN1_I5"
-    );
-    assert_eq!(smn1_i5.split_count, 20);
-    assert_eq!(smn1_i5.ambiguous_split, 16);
+    // I5: one table keeps both copies; `splice-screen` pools them for the cohort.
+    let smn1_i5 = get(key_of(&fx.smn1_ex, 4)).expect("SMN1_I5");
+    let smn2_i5 = get(key_of(&fx.smn2_ex, 4)).expect("SMN2_I5");
+    assert_eq!((smn1_i5.split_count, smn1_i5.ambiguous_split), (16, 16));
+    assert_eq!((smn2_i5.split_count, smn2_i5.ambiguous_split), (4, 0));
 
     // I6 and I7: c.840C>T keeps SMN1 and SMN2 strictly UNMERGED!
     // (The 4 mate-rescued SMN2_I5 R2 mates at 970..1090 also cross SMN2_I6 & SMN2_I7 => 12 + 4 = 16.)
@@ -210,48 +207,4 @@ fn finalize_summary_pools_smn_i5_without_merging_exon7_i6_or_i7() {
     let smn2_i7 = get(key_of(&fx.smn2_ex, 6)).expect("SMN2_I7 unmerged");
     assert_eq!((smn1_i7.split_count, smn2_i7.split_count), (12, 16));
     assert!(smn1_i7.ambiguous_split * 2 < smn1_i7.split_count);
-}
-
-#[test]
-fn pool_paralog_rows_shares_absorbed_donor_splits_across_sibling_and_paired_groups() {
-    let fx = build_smn_fixture();
-    let k = |d, a| PackedJunctionKey::new(0, d, a, SpliceStrand::Forward).expect("key");
-    let mk = |key, split, ambig| Fraser2JaccardRow {
-        key,
-        split_count: split,
-        ambiguous_split: ambig,
-        h1_alt_count: 0,
-        h2_ref_count: 0,
-        donor_split_sum: split,
-        acceptor_split_sum: split,
-        unsplit_donor: 0,
-        unsplit_acceptor: 0,
-        jaccard: 1.0,
-    };
-    // Two paralog groups sharing SMN1/SMN2 E2 donor: I2 (E2->E3) and E3skip (E2->E4),
-    // plus an unpooled cryptic junction sitting at SMN2's absorbed E2 donor.
-    let (i2_1, i2_2) = (
-        k(fx.smn1_ex[1].1, fx.smn1_ex[2].0),
-        k(fx.smn2_ex[1].1, fx.smn2_ex[2].0),
-    );
-    let (sk_1, sk_2) = (
-        k(fx.smn1_ex[1].1, fx.smn1_ex[3].0),
-        k(fx.smn2_ex[1].1, fx.smn2_ex[3].0),
-    );
-    let smn2_sib = k(fx.smn2_ex[1].1, fx.smn2_ex[2].0 + 40);
-    let mut rows = vec![
-        mk(i2_1, 80, 75),
-        mk(sk_1, 40, 35),
-        mk(i2_2, 20, 0),
-        mk(smn2_sib, 25, 0),
-        mk(sk_2, 10, 0),
-    ];
-    rows.sort_unstable_by_key(|r| r.key);
-    crate::junction_learn::pool_paralog_rows(&fx.index.chroms, &mut rows, 0.1);
-    let find = |key| rows.iter().find(|r| r.key == key).expect("present");
-    let (r_i2, r_sk, r_sib) = (find(i2_1), find(sk_1), find(smn2_sib));
-    assert_eq!(r_i2.donor_split_sum, 175);
-    assert_eq!(r_sk.donor_split_sum, 175);
-    assert_eq!(r_sib.donor_split_sum, 175);
-    assert!(r_sib.jaccard < 0.20, "sibling J={}", r_sib.jaccard);
 }

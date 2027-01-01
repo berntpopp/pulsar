@@ -3,7 +3,7 @@
 <p align="center">
   <a href="https://github.com/berntpopp/pulsar/actions/workflows/ci.yml"><img src="https://github.com/berntpopp/pulsar/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
-  <a href="https://github.com/berntpopp/pulsar/releases/tag/v0.29.0"><img src="https://img.shields.io/badge/version-v0.29.0-informational" alt="Version v0.29.0"></a>
+  <a href="https://github.com/berntpopp/pulsar/releases/tag/v0.30.0"><img src="https://img.shields.io/badge/version-v0.30.0-informational" alt="Version v0.30.0"></a>
   <a href="#license-and-disclaimer"><img src="https://img.shields.io/badge/use-research%20only-lightgrey" alt="Research use only"></a>
 </p>
 
@@ -28,7 +28,7 @@ commands then use those tables to find splicing and expression outliers.
 <!-- BENCHMARKS:START -->
 <!-- Generated from docs/benchmarks/benchmarks.toml by scripts/render_readme_benchmarks.py -->
 
-Measured on GIAB HG002 (v0.28.0, 16 threads on Intel Xeon Cascade Lake nodes). Per-benchmark run details and release provenance are in the [benchmark report](docs/benchmarks/current-release.md). The tables were not repeated for v0.29.0; its changes are measured in the [v0.29 audit](results/v029_audit.md).
+Measured on GIAB HG002 and, for ONT direct RNA, HG004 (v0.28.0, 16 threads on Intel Xeon Cascade Lake nodes). Per-benchmark run details and release provenance are in the [benchmark report](docs/benchmarks/current-release.md). Only the ONT SNP row was repeated for v0.29.0. The changes since v0.28.0 are measured in the [v0.29 audit](results/v029_audit.md) and the [v0.30 validation](results/v030_release_validation.md).
 
 ### Speed and memory
 
@@ -36,7 +36,7 @@ Measured on GIAB HG002 (v0.28.0, 16 threads on Intel Xeon Cascade Lake nodes). P
 |---|---:|---:|---:|---:|---:|---|
 | PacBio Kinnex (5.00M reads) | **10m35s** | 98m27s | **9.3×** | **11.9 GiB** | 22.7 GiB | `minimap2 + bcftools + whatshap` |
 | Illumina (107.4M pairs) | **17m30s** | 114m40s | **6.6×** | **11.0 GiB** | 31.8 GiB | `STAR + bcftools` |
-| ONT direct RNA (7.01M reads) | **9m27s** | 44m42s | **4.7×** | **12.0 GiB** | 22.0 GiB | `minimap2 + bcftools + whatshap` |
+| ONT direct RNA, HG004 (7.01M reads) | **9m27s** | 44m42s | **4.7×** | **12.0 GiB** | 22.0 GiB | `minimap2 + bcftools + whatshap` |
 
 Times cover alignment, variant calling, and (long reads) phasing; `bcftools` ran as a single process and `whatshap` on one thread. Illumina runs were in separate sessions (the same-session pulsar run took 34m53s, 3.3× faster).
 
@@ -48,9 +48,9 @@ F1 with `(Precision / Recall)` at higher depth, plus `DP >= 4` F1. Bold marks th
 |---|---:|---:|---:|---:|---|
 | PacBio Kinnex (`DP >= 15`) | **0.904** (96.6% / 84.8%) | 0.871 (79.7% / 96.1%) | 0.726 | **0.791** | `minimap2 + bcftools` |
 | Illumina (`DP >= 8`) | **0.621** (55.1% / 71.1%) | 0.607 (59.2% / 62.2%) | 0.483 | **0.494** | `STAR + bcftools` |
-| ONT direct RNA (`DP >= 15`) | 0.393 (42.0% / 37.0%) | **0.404** (38.2% / 43.0%) | 0.331 | **0.355** | `minimap2 + bcftools` |
+| ONT direct RNA, HG004, v0.29.0 (`DP >= 15`) | **0.662** (70.0% / 62.7%) | 0.628 (59.3% / 66.9%) | **0.544** | 0.537 | `minimap2 + bcftools` |
 
-Recall is measured within each aligner's covered regions, so site sets differ slightly. RNA editing lowers Illumina precision for both pipelines. Kinnex phasing switch error: 0.04% (10/24,211 pairs) vs 1.74% (657/37,676) for `whatshap`.
+Recall is measured within each aligner's covered regions, so site sets differ slightly. RNA editing lowers Illumina precision for both pipelines. For ONT, pulsar's `RNA_EDIT` calls are left out; `bcftools` has no such filter, and giving it one does not raise its F1. GIAB labels the ONT file HG002, but the genotypes of its reads match HG004; earlier releases scored it against the wrong truth ([details](results/giab_ont_labels.md)). Kinnex phasing switch error: 0.04% (10/24,211 pairs) vs 1.74% (657/37,676) for `whatshap`.
 
 ### Simulated data
 
@@ -72,14 +72,20 @@ Long-read simulated scores (no comparator): splice-junction F1 `0.818` (ONT dire
 
 **Prebuilt binaries.** The [Releases](https://github.com/berntpopp/pulsar/releases) page has Linux builds for
 x86-64 (`generic`, `avx2`, `avx512`) and aarch64. If you are unsure which x86-64 build to use, take `generic`.
+Releases from v0.30.0 on need glibc 2.28 or newer (RHEL/Rocky 8, Debian 10, Ubuntu 20.04). v0.29.0 needs glibc 2.39
+on aarch64 and 2.34 on x86-64, where it prints a harmless `weak version` notice below 2.39.
 
 **From source.** Requires Rust 1.99.1, which [rustup](https://rustup.rs/) installs from `rust-toolchain.toml`.
 
 ```bash
 git clone https://github.com/berntpopp/pulsar.git && cd pulsar
-cargo build --release -p pulsar-cli
+RUSTFLAGS="-C target-feature=+sse4.2 -C llvm-args=-x86-branches-within-32B-boundaries" \
+  cargo build --release --locked -p pulsar-cli
 # Binary at target/release/pulsar
 ```
+
+The flags save CPU time on some Intel processors (measured on Cascade Lake) and do not change the results. On aarch64, leave
+out the `RUSTFLAGS` line.
 
 ## Quick start
 
@@ -120,6 +126,12 @@ Pass one table per sample. Both commands need at least 25 samples by default. Th
 pulsar splice-screen -o splicing.tsv s1=s1.fraser.tsv s2=s2.fraser.tsv ...
 pulsar outrider -o expression.tsv s1=s1.counts.tsv s2=s2.counts.tsv ...
 ```
+
+## Use with other tools
+
+Many tools read pulsar's BAM files and tables, among them featureCounts, FRASER, rMATS, and GATK. **Arriba and STAR-Fusion do
+not work with them: Arriba reports 0 fusions and gives no error.** Use `--out-fusions` instead. The command-line guide lists
+[which tools were tested](docs/cli-guide.md#using-the-output-with-other-tools).
 
 ## Known limits
 

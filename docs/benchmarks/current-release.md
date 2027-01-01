@@ -13,7 +13,8 @@ only for ONT direct RNA, for short-read indels next to splice sites, and at rare
 - On PacBio Kinnex, pulsar has higher SNP precision and lower recall than `minimap2 + bcftools`. Its F1 is higher
   from a read depth of 8, and lower when sites with a depth of 4 to 7 are included.
 - On Illumina, SNP F1 is close to `STAR + bcftools` at full depth and lower on a subset of 1 million pairs.
-- On ONT direct RNA, `minimap2 + bcftools` has the higher SNP F1 on HG002, and pulsar on held-out HG001.
+- On ONT direct RNA, pulsar has the higher SNP F1 on HG004 and on held-out HG001. On HG004 at `DP >= 4`, the lead is
+  small, and both tools are equal where both cover the site.
 
 **Setup**
 
@@ -21,11 +22,16 @@ only for ONT direct RNA, for short-read indels next to splice sites, and at rare
 | --- | --- |
 | **Hardware** | Intel Xeon Cascade Lake cluster nodes, 16 threads, unless noted |
 | **Comparators** | `STAR 2.7.11b`, `HISAT2 2.2.1`, `minimap2 2.31-r1302`, `bcftools 1.21`, `whatshap`, `featureCounts 2.1.1`, `FRASER 2.6.1`, `OUTRIDER 1.28.1`, `Arriba`, `GATK ASEReadCounter` |
-| **Truth, human data** | GIAB v4.2.1 for HG002 and HG001, scored with `hap.py` and `whatshap compare` |
+| **Truth, human data** | GIAB v4.2.1 for HG002, HG004 and HG001, scored with `hap.py` and `whatshap compare` |
 | **Truth, simulated data** | [`pulsar-sim`](https://github.com/berntpopp/pulsar-sim), a simulator and scorer by the same author as pulsar |
 | **Reference** | GRCh38 with GENCODE v46 |
 
-## 1. Human data at full depth (GIAB HG002)
+## 1. Human data at full depth (GIAB HG002 and HG004)
+
+Kinnex and Illumina reads are from HG002. The ONT direct RNA reads are from **HG004**: GIAB's file is labelled HG002
+GM24385, but its genotypes match HG004 at 94.6% of informative sites and HG002 at 56.4%. Up to v0.29.0, this report
+compared them with the HG002 truth, which made both pipelines look much worse. See
+[GIAB ONT labels](../../results/giab_ont_labels.md).
 
 ### Speed and memory
 
@@ -36,7 +42,7 @@ only for ONT direct RNA, for short-read indels next to splice sites, and at rare
 | Illumina, 107,373,418 pairs | pulsar v0.28.0 (exclusive median: v0.27.0) | One run | **17m30s** | **11.01 GiB** |
 | | pulsar v0.26.0 | One run | 34m53s | 12.53 GiB |
 | | `STAR + bcftools` | 29m05s + 85m35s | 114m40s | 31.78 GiB |
-| ONT direct RNA, 7,013,649 reads | pulsar v0.28.0 (shared node: 11m26s) | One run | **9m27s** | **11.96 GiB** |
+| ONT direct RNA (HG004), 7,013,649 reads | pulsar v0.28.0 (shared node: 11m26s) | One run | **9m27s** | **11.96 GiB** |
 | | `minimap2 + bcftools + whatshap` | 19m19s + 23m15s + 2m08s | 44m42s | 21.97 GiB |
 
 All aligners used 16 threads. `bcftools mpileup | bcftools call` ran as a single process with threaded compression,
@@ -64,13 +70,19 @@ Precision / recall / F1 at sites with at least the given read depth (`DP`).
 | | `minimap2 + bcftools` | 0.748 / 0.839 / **0.791** | 0.781 / 0.928 / 0.848 | 0.797 / 0.961 / 0.871 |
 | Illumina | pulsar v0.28.0 | 0.551 / 0.430 / 0.483 | 0.551 / 0.711 / **0.621** | 0.642 / 0.878 / 0.742 |
 | | `STAR + bcftools` | 0.516 / 0.475 / **0.494** | 0.592 / 0.622 / 0.607 | Not measured |
-| ONT direct RNA | pulsar v0.28.0 | 0.438 / 0.266 / 0.331 | 0.429 / 0.336 / 0.376 | 0.420 / 0.370 / 0.393 |
-| | `minimap2 + bcftools` | 0.404 / 0.316 / **0.355** | 0.396 / 0.384 / **0.390** | 0.382 / 0.430 / **0.404** |
+| ONT direct RNA (HG004) | pulsar v0.29.0 | 0.709 / 0.442 / **0.544** | 0.705 / 0.566 / **0.628** | 0.700 / 0.627 / **0.662** |
+| | `minimap2 + bcftools` | 0.611 / 0.479 / 0.537 | 0.609 / 0.593 / 0.601 | 0.593 / 0.669 / 0.628 |
 
 - **Recall denominators differ slightly.** Recall is measured where each aligner reaches the given depth, within the
   GIAB high-confidence regions. On 1 million Illumina pairs at `DP >= 4`, this covers about 9,618 sites for pulsar,
   9,172 for `STAR`, and 8,868 for `HISAT2`.
 - **RNA editing lowers Illumina precision** for both pipelines, mostly in Alu repeats and introns.
+- **Editing filter on ONT:** pulsar's 4,048 `RNA_EDIT` calls are left out of its scores; `bcftools` has no such filter.
+  With them, pulsar's F1 at `DP >= 15` is 0.576. Removing likely editing sites from `bcftools` in three ways does not
+  raise its F1 (0.610 to 0.624), so the missing filter does not explain pulsar's lead
+  ([details](../../results/giab_ont_labels.md#how-much-of-the-lead-comes-from-the-editing-filter)).
+- **Same sites for both on ONT:** where both aligners reach the depth, F1 is 0.556 for pulsar and 0.557 for `bcftools`
+  at `DP >= 4`, 0.640 and 0.620 at `DP >= 8`, and 0.676 and 0.648 at `DP >= 15`.
 
 ### Indel accuracy
 
@@ -80,11 +92,10 @@ Precision / recall / F1 at sites with at least the given read depth (`DP`).
 | | `minimap2 + bcftools` | 0.418 / 0.489 / 0.512 | Not reported |
 | Illumina | pulsar v0.28.0 | 0.281 / 0.357 / 0.433 | 28,210 |
 | | `STAR + bcftools` | 0.270 / 0.351 / not measured | Not reported |
-| ONT direct RNA | pulsar v0.28.0 | 0.019 / 0.027 / 0.014 | 320 |
-| | `minimap2 + bcftools` | 0.016 at `DP >= 8` | 2,136 |
+| ONT direct RNA (HG004) | pulsar v0.29.0 | 0.025 / 0.036 / 0.024 | 312 |
+| | `minimap2 + bcftools` | 0.016 / 0.021 / 0.026 | 2,120 |
 
-On Illumina, v0.28.0 has 35 to 43 fewer indel false positives than v0.27.0 and loses no true positives. ONT direct
-RNA indel F1 was 0.026 at `DP >= 8` in v0.26.0.
+On Illumina, v0.28.0 has 35 to 43 fewer indel false positives than v0.27.0 and loses no true positives.
 
 ### Phasing and mapping
 
@@ -94,8 +105,11 @@ RNA indel F1 was 0.026 at `DP >= 8` in v0.26.0.
 | | `minimap2 + bcftools + whatshap` | 37,676 | 657 (1.74%) | 99.98% | 96.1% / 98.2% |
 | Illumina | pulsar v0.28.0 | – | – | 96.76% | 97.6% / 99.8% |
 | | `STAR + bcftools` | – | – | 93.86% | Not reported |
-| ONT direct RNA | pulsar v0.28.0 | 408 | 1 (0.25%) | 36.13% | 97.8% / 99.1% |
-| | `minimap2 + bcftools + whatshap` | 430 | 5 (1.16%) | 35.40% | 96.6% / 99.5% |
+| ONT direct RNA (HG004) | pulsar v0.29.0 (mapping: v0.28.0) | 1,218 | 3 (0.25%) | 36.13% | 97.8% / 99.1% |
+| | `minimap2 + bcftools + whatshap` | 1,010 | 5 (0.50%) | 35.40% | 96.6% / 99.5% |
+
+GIAB has no phased truth for HG004. Its phase was derived from HG002, its son: 1,658,293 heterozygous sites where the
+inherited allele is known.
 
 ### Junction table compared with STAR
 
@@ -244,6 +258,7 @@ Without a VCF, monoallelic genes are rarely found, because RNA reads from one al
 
 ## Sources
 
+- [`results/giab_ont_labels.md`](../../results/giab_ont_labels.md): identity and scores of the ONT direct RNA data
 - [`results/v028_capability_benchmarks.md`](../../results/v028_capability_benchmarks.md): comparisons with other tools
 - [`results/v027_cluster_sr_validation.md`](../../results/v027_cluster_sr_validation.md): Illumina timing and junction table
 - [Changelog](../../CHANGELOG.md): v0.28.0 results for ONT direct RNA, short-read indels, and speed

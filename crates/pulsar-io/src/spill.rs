@@ -241,9 +241,17 @@ pub(crate) fn push_run_entry(
     Ok(())
 }
 
-/// One fast gzip member of `raw`.
+/// One gzip member of the run entries `raw`, fast-compressed unless the first one (so, in key order,
+/// every one) is unmapped: unmapped reads sort by input index, so the merge reads that part of the
+/// runs one run after the other, and inflating it would keep one core busy and the others waiting.
 pub(crate) fn gzip_member(raw: &[u8]) -> io::Result<Vec<u8>> {
-    let mut gz = GzEncoder::new(Vec::with_capacity(raw.len() >> 1), Compression::fast());
+    let unmapped = raw.first() == Some(&u8::MAX);
+    let (cap, level) = if unmapped {
+        (raw.len() + (raw.len() >> 8) + 64, Compression::none())
+    } else {
+        (raw.len() >> 1, Compression::fast())
+    };
+    let mut gz = GzEncoder::new(Vec::with_capacity(cap), level);
     gz.write_all(raw)?;
     gz.finish()
 }

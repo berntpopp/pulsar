@@ -163,6 +163,10 @@ def steps() -> list[Step]:
         align_step("sr", "sr", sr, sr_outputs),
         align_step("sr_bam", "sr", sr, {"bam": "bam"}),
         align_step("sr_pcrm", "sr", sr, {"pcrm": "pcrm"}),
+        # Own fixture with stored STAR output; `star_files_test.rs` compares the two.
+        align_step("sr_star", "sr", ("--pair", "{star}/R1.fq", "{star}/R2.fq"),
+                   {"bam": "bam", "star-counts": "bedgraph", "star-log": "bedgraph"}, "--mapq-unique", "255",
+                   "--fasta", "{star}/ref.fa", "--gtf", "{star}/genes.gtf"),
         align_step("sr_two_pass", "sr", sim, {"sam": "sam", "fraser": "tsv"}, "--two-pass", "--learn-single-fragment"),
         align_step("sr_single", "sr", ("--single", "{golden}/sr/R1.fq.gz"), {"sam": "sam", "counts": "tsv"}),
         align_step("sr_sim", "sr", sim, {"sam": "sam", "vcf": "vcf", **tables}, "--ase-from-calls"),
@@ -183,6 +187,8 @@ def steps() -> list[Step]:
                               {"sam": "sam", "fusions": "tsv"}, *fus))  # fmt: skip
     out.append(align_step("sr_fusion", "sr", ("--pair", "{data}/fus_R1.fq", "{data}/fus_R2.fq"),
                           {"sam": "sam", "fusions": "tsv"}, *fus))  # fmt: skip
+    out.append(align_step("sr_inverted_copy", "sr", ("--single", "{data}/inv.fq"), {"sam": "sam", "counts": "tsv"},
+                          "--fasta", "{data}/inv.fa", "--gtf", "{data}/inv.gtf"))  # fmt: skip
     n, rank = golden_data.N_SAMPLES, golden_data.RANK_SAMPLES
     calls = {"tsv": "tsv", "tsv.samples.tsv": "tsv"}
     bb, nb = (("--null", null, "--latent-q", "2") for null in ("bb-ae", "nb-ae"))
@@ -204,7 +210,7 @@ def prefix(work: Path, step: str, threads: int) -> Path:
 
 def run_step(binary: Path, work: Path, step: Step, threads: int) -> None:
     out = prefix(work, step.name, threads)
-    values = {"ref": GOLDEN / "reference.fa", "gtf": GOLDEN / "transcripts.gtf", "golden": GOLDEN,
+    values = {"ref": GOLDEN / "reference.fa", "gtf": GOLDEN / "transcripts.gtf", "golden": GOLDEN, "star": ROOT / "fixtures/star",
               "data": work / "data", "out": out, "t": threads,
               "dep": prefix(work, step.after, threads) if step.after else ""}  # fmt: skip
     cmd = [str(binary), *(a.format(**values) for a in step.args)]
@@ -332,6 +338,7 @@ def gate(binary: Path, manifest: Path, update: bool) -> list[str]:
         data.mkdir()
         golden_data.reads(GOLDEN, data)
         golden_data.fusion(data)
+        golden_data.inverted_copy(data)
         golden_data.cohort(data / "cohort")
         res = run_all(binary, work)
         errors = fixture_errors() + res.errors

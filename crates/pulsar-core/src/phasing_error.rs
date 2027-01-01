@@ -548,7 +548,12 @@ pub(crate) fn singleton_passes_platform(
 ) -> bool {
     match effective_platform(cfg) {
         LongReadPlatform::Hifi => {
-            v.depth >= 6 && v.alt_count >= 3 && (0.20..=0.80).contains(&v.af) && v.gq >= 20
+            // A few reads cannot tell an A>G variant from the far more common ADAR editing.
+            let edit_depth = [0, 6][usize::from(is_editing_base_pair(v, true, false).0)];
+            v.depth >= cfg.min_hom_depth.min(6).max(edit_depth)
+                && v.alt_count >= v.depth.div_ceil(2).min(3)
+                && (0.20..=0.80).contains(&v.af)
+                && v.gq >= 20
         }
         LongReadPlatform::OntCdna => {
             let sb_ok = strand_counts.is_none_or(|sc| !fails_cdna_snv_strand_bias(sc));

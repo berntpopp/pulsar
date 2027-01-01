@@ -89,9 +89,10 @@ pub fn detect_fusions_and_circrna_store<R: ReadSeqs + ?Sized>(
         .enumerate()
         .map_init(Vec::new, |seq_buf, (r_idx, aln_opt)| {
             let aln = aln_opt.as_ref()?;
+            let bounds = clipped_bounds(aln, reads.seq_len(r_idx))?;
             reads
                 .with_seq(r_idx, seq_buf, |raw| {
-                    align_best_clip(index, raw, aln, &cfg, opts)
+                    align_best_clip(index, raw, (aln, bounds), &cfg, opts)
                 })
                 .map(|(split_q, len, is_head, subs)| (r_idx, split_q, len, is_head, subs))
         })
@@ -128,21 +129,25 @@ pub fn detect_fusions_and_circrna_store<R: ReadSeqs + ?Sized>(
     (fusions, circ_rnas)
 }
 
+/// The aligned query range of a read with an unaligned end long enough for a second alignment.
+fn clipped_bounds(aln: &LongReadAlignment, r_len: usize) -> Option<(usize, usize)> {
+    let (q_start, q_end) = aln_query_bounds(aln, r_len);
+    let rem_tail = r_len.saturating_sub(q_end);
+    let covered = q_end.saturating_sub(q_start) + 45 >= r_len || (rem_tail < 35 && q_start < 35);
+    (!covered).then_some((q_start, q_end))
+}
+
 /// The better clipped end of a read: `(split, read length, is head, (alignment, same with CIGAR))`.
 /// Calls use the first alignment; the second, with its exact ends, `CIGAR` and `NM`, is written out.
 fn align_best_clip(
     index: &VariantSplicedIndex,
     raw_read: &[u8],
-    aln: &LongReadAlignment,
+    (aln, (q_start, q_end)): (&LongReadAlignment, (usize, usize)),
     cfg: &AlignConfig,
     opts: LongCoreOpts,
 ) -> Option<(usize, usize, bool, (LongReadAlignment, LongReadAlignment))> {
     let r_len = raw_read.len();
-    let (q_start, q_end) = aln_query_bounds(aln, r_len);
     let rem_tail = r_len.saturating_sub(q_end);
-    if q_end.saturating_sub(q_start) + 45 >= r_len || (rem_tail < 35 && q_start < 35) {
-        return None;
-    }
     let _chr = index.chroms.get(usize::from(aln.chrom_id))?;
     let seq = orient_seq(raw_read, aln.is_rc);
     let (tail, head) = (

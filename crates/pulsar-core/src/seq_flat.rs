@@ -5,16 +5,17 @@
 //! with 100 % lossless byte-for-byte round-trip fidelity.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use crate::aligner_long_cigar::orient_seq;
 
 const EXC_CODE: u8 = 15;
-const DECODE_LUT: [u8; 16] = *b"ACGTNacgtnNNNNNN";
+const DECODE_LUT: [u8; 16] = *b"NCGTNacgtnANNNNN";
 
 #[inline]
 const fn encode_base(b: u8) -> u8 {
     match b {
-        b'A' => 0,
+        b'A' => 10, // 0 is never written, so a hole in a spill file shows as a zero byte
         b'C' => 1,
         b'G' => 2,
         b'T' => 3,
@@ -28,10 +29,24 @@ const fn encode_base(b: u8) -> u8 {
     }
 }
 
+/// [`encode_base`] by byte: bases are random, so a `match` per base mispredicts most of the time.
+const ENCODE_LUT: [u8; 256] = {
+    let (mut lut, mut b) = ([0; 256], 0u8);
+    loop {
+        lut[b as usize] = encode_base(b);
+        if b == u8::MAX {
+            break lut;
+        }
+        b += 1;
+    }
+};
+
 /// Flat 4-bit packed storage for arbitrary-length reads with lossless exception overlay.
 #[derive(Debug, Clone, Default)]
 pub struct FlatSeqStore {
     data: Vec<u8>,
+    /// Packed bytes already moved out by [`Self::take_packed`]; `data` starts after them.
+    taken: usize,
     /// Cumulative base offsets (`offsets.len() == n_reads + 1`, `offsets[0] == 0`).
     offsets: Vec<u64>,
     /// Sorted `(global_base_idx, raw_byte)` for any byte outside `ACGTNacgtn`.
@@ -44,6 +59,7 @@ impl FlatSeqStore {
     pub fn new() -> Self {
         Self {
             data: Vec::new(),
+            taken: 0,
             offsets: vec![0],
             exceptions: Vec::new(),
         }
@@ -94,28 +110,66 @@ impl FlatSeqStore {
             self.offsets.push(0);
         }
         let base_start = *self.offsets.last().unwrap_or(&0);
-        let new_total = base_start + seq.len() as u64;
-        let need_bytes = usize::try_from(new_total.div_ceil(2)).unwrap_or(usize::MAX);
-        if need_bytes > self.data.len() {
-            self.data.resize(need_bytes, 0);
+        let code = |b: u8| ENCODE_LUT[usize::from(b)];
+        let mut rest = seq;
+        if base_start & 1 == 1
+            && let (Some(half), Some((&b, tail))) = (self.data.last_mut(), seq.split_first())
+        {
+            *half |= code(b) << 4;
+            rest = tail;
         }
-        for (base_idx, &b) in (base_start..).zip(seq.iter()) {
-            let code = encode_base(b);
-            if code == EXC_CODE {
-                self.exceptions.push((base_idx, b));
-            }
-            let byte_idx = usize::try_from(base_idx >> 1).unwrap_or(0);
-            if (base_idx & 1) == 0 {
-                self.data[byte_idx] |= code;
-            } else {
-                self.data[byte_idx] |= code << 4;
-            }
+        let pack = |two: &[u8]| code(two[0]) | two.get(1).map_or(0, |&b| code(b) << 4);
+        self.data.extend(rest.chunks(2).map(pack));
+        let bases = (base_start..).zip(seq.iter().copied());
+        self.exceptions
+            .extend(bases.filter(|&(_, b)| code(b) == EXC_CODE));
+        self.offsets.push(base_start + seq.len() as u64);
+    }
+
+    /// Move the packed bytes that no later [`Self::push`] can change out of the store; with `last`
+    /// also a half-filled final byte (no `push` may follow). The returned parts
+    /// follow each other in the [`Self::packed_range`] coordinates; their reads can then only be
+    /// decoded with [`Self::decode_packed_into`].
+    pub fn take_packed(&mut self, last: bool) -> Vec<u8> {
+        let odd = self.offsets.last().is_some_and(|n| n & 1 == 1);
+        let keep = usize::from(odd && !last).min(self.data.len());
+        let tail = self.data.split_off(self.data.len() - keep);
+        let out = std::mem::replace(&mut self.data, tail);
+        self.taken += out.len();
+        out
+    }
+
+    /// Put back all the packed bytes moved out by [`Self::take_packed`].
+    pub fn restore_packed(&mut self, data: Vec<u8>) {
+        self.data = data;
+        self.taken = 0;
+    }
+
+    /// Number of bytes moved out by [`Self::take_packed`].
+    #[must_use]
+    pub const fn taken_bytes(&self) -> usize {
+        self.taken
+    }
+
+    /// Byte range of read `idx` in the packed data (`0..0` if out of range).
+    #[must_use]
+    pub fn packed_range(&self, idx: usize) -> Range<u64> {
+        match (self.offsets.get(idx), self.offsets.get(idx + 1)) {
+            (Some(&s), Some(&e)) => (s >> 1)..e.div_ceil(2),
+            _ => 0..0,
         }
-        self.offsets.push(new_total);
     }
 
     /// Decode read `idx` verbatim into `buf` (clearing `buf` first).
     pub fn decode_into(&self, idx: usize, buf: &mut Vec<u8>) {
+        let r = self.packed_range(idx);
+        let at = |p: u64| usize::try_from(p).unwrap_or(usize::MAX);
+        let packed = self.data.get(at(r.start)..at(r.end)).unwrap_or(&[]);
+        self.decode_packed_into(idx, packed, buf);
+    }
+
+    /// [`Self::decode_into`] from the bytes `packed` at [`Self::packed_range`] of read `idx`.
+    pub fn decode_packed_into(&self, idx: usize, packed: &[u8], buf: &mut Vec<u8>) {
         buf.clear();
         let Some(&start) = self.offsets.get(idx) else {
             return;
@@ -125,20 +179,22 @@ impl FlatSeqStore {
         };
         let len = usize::try_from(end.saturating_sub(start)).unwrap_or(0);
         buf.reserve(len);
+        let first = start >> 1;
+        let byte_at = |p: u64| packed[usize::try_from((p >> 1) - first).unwrap_or(0)];
         let mut p = start;
         if (p & 1) == 1 && p < end {
-            let nib = (self.data[usize::try_from(p >> 1).unwrap_or(0)] >> 4) & 0xF;
+            let nib = (byte_at(p) >> 4) & 0xF;
             buf.push(DECODE_LUT[usize::from(nib)]);
             p += 1;
         }
         while p + 1 < end {
-            let byte = self.data[usize::try_from(p >> 1).unwrap_or(0)];
+            let byte = byte_at(p);
             buf.push(DECODE_LUT[usize::from(byte & 0xF)]);
             buf.push(DECODE_LUT[usize::from(byte >> 4)]);
             p += 2;
         }
         if p < end {
-            let nib = self.data[usize::try_from(p >> 1).unwrap_or(0)] & 0xF;
+            let nib = byte_at(p) & 0xF;
             buf.push(DECODE_LUT[usize::from(nib)]);
         }
         if !self.exceptions.is_empty() {
@@ -198,6 +254,31 @@ impl<S: AsRef<[u8]> + Sync> ReadSeqs for [S] {
     }
 }
 
+/// `orient_seq` without an allocation.
+pub fn orient_in_place(is_rc: bool, buf: &mut [u8]) {
+    if is_rc {
+        buf.reverse();
+        for b in buf.iter_mut() {
+            *b = match *b {
+                b'A' | b'a' => b'T',
+                b'C' | b'c' => b'G',
+                b'G' | b'g' => b'C',
+                b'T' | b't' | b'U' | b'u' => b'A',
+                _ => b'N',
+            };
+        }
+    } else {
+        // Match `orient_seq(raw, false)` byte-for-byte: uppercase ASCII and fold RNA `U`/`u` -> `T`.
+        for b in buf.iter_mut() {
+            if (*b | 0x20) == b'u' {
+                *b = b'T';
+            } else if b.is_ascii_lowercase() {
+                *b = b.to_ascii_uppercase();
+            }
+        }
+    }
+}
+
 impl ReadSeqs for FlatSeqStore {
     fn len(&self) -> usize {
         Self::len(self)
@@ -220,27 +301,7 @@ impl ReadSeqs for FlatSeqStore {
         f: impl FnOnce(&[u8]) -> R,
     ) -> R {
         self.decode_into(idx, buf);
-        if is_rc {
-            buf.reverse();
-            for b in buf.iter_mut() {
-                *b = match *b {
-                    b'A' | b'a' => b'T',
-                    b'C' | b'c' => b'G',
-                    b'G' | b'g' => b'C',
-                    b'T' | b't' | b'U' | b'u' => b'A',
-                    _ => b'N',
-                };
-            }
-        } else {
-            // Match `orient_seq(raw, false)` byte-for-byte: uppercase ASCII and fold RNA `U`/`u` -> `T`.
-            for b in buf.iter_mut() {
-                if (*b | 0x20) == b'u' {
-                    *b = b'T';
-                } else if b.is_ascii_lowercase() {
-                    *b = b.to_ascii_uppercase();
-                }
-            }
-        }
+        orient_in_place(is_rc, buf);
         f(buf)
     }
 }
@@ -284,6 +345,18 @@ mod tests {
                     );
                 });
             }
+        }
+        let mut parts = FlatSeqStore::new();
+        let mut spilled = Vec::new();
+        for (i, s) in inputs.iter().enumerate() {
+            parts.push(s);
+            spilled.extend(parts.take_packed(i + 1 == inputs.len()));
+        }
+        for (i, want) in inputs.iter().enumerate() {
+            let r = parts.packed_range(i);
+            let at = |p| usize::try_from(p).unwrap();
+            parts.decode_packed_into(i, &spilled[at(r.start)..at(r.end)], &mut buf);
+            assert_eq!(buf.as_slice(), *want, "mismatch at spilled read {i}");
         }
         // Direct-RNA U/u bases fold to T on the forward strand identically to orient_seq.
         let mut rna = FlatSeqStore::new();

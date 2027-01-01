@@ -2,7 +2,7 @@
 
 [← Documentation index](README.md)
 
-This page describes what pulsar v0.29.0 does not support and where its results need care. Unless stated otherwise,
+This page describes what pulsar v0.30.0 does not support and where its results need care. Unless stated otherwise,
 error rates come from simulated data.
 
 ## The most important limits
@@ -14,6 +14,8 @@ error rates come from simulated data.
 - **Cohort commands need at least 25 samples.** P-values are not calibrated below that.
 - **Batch effects are not corrected.** All samples must match in tissue and library protocol.
 - **`--out-cram` does not write standard CRAM.** `samtools`, IGV, and GATK cannot read it. Use BAM.
+- **Arriba reports 0 fusions on a pulsar BAM, without an error.** Use `--out-fusions`. See
+  [which tools can read pulsar's files](cli-guide.md#using-the-output-with-other-tools).
 
 These features are not available: a per-site allele count table like that of `GATK ASEReadCounter`, `--out-sj` for long
 reads, and stable identifiers for groups of near-identical genes.
@@ -62,10 +64,14 @@ reads, and stable identifiers for groups of near-identical genes.
 - **Short overhangs:** One or two bases past a junction are not evidence for either copy, so such reads keep `NH 1`. The
   same applies to 3 to 5 bases that fit two exons by chance (exons that agree in fewer than 12 of their first 16 bases).
   The chosen exon is then a guess, although `MAPQ` is 60.
-- **Gene copies such as *SMN1* and *SMN2*:** Short reads cannot tell identical copies apart. `splice-screen` pools them,
-  so a call names the pair of genes, not the affected copy. Exons that differ, such as exon 7, stay separate. If
-  `n_split_ambiguous` is close to `n_split`, the counts are pooled. Unsplit reads that fit two loci are not shown
+- **Gene copies such as *SMN1* and *SMN2*:** Short reads cannot tell identical copies apart. `splice-screen` pools them if
+  at least half of the cohort's reads fit both. A call is then reported at the first copy in the genome (*HYDIN2* for
+  *HYDIN*), but the event can be in either. Exons that differ, such as exon 7, stay separate. The tables of `align` list
+  each copy, and a read that fits both counts at the copy it was placed at. Unsplit reads that fit two loci are not shown
   separately.
+- **Many isoforms and short exons:** If a gene has many isoforms with exons of about 35 bp, a read that fits a second copy
+  can still get `MAPQ` 60. In simulated reads, this was the case for 0.7% of the mates of *PMS2* and for 0.3% to 0.4% of
+  those of *SMN1* and *SMN2*.
 - **Mates with many differences:** A mate with 5 or more differences from its own gene is placed at an exact copy
   elsewhere, if there is one. A read moved next to its mate at the cost of extra edits gets `NH >= 2` and `MAPQ <= 3`,
   and cannot support a new junction.
@@ -89,15 +95,18 @@ reads, and stable identifiers for groups of near-identical genes.
 ### Accuracy on human data
 
 The [benchmark report](benchmarks/current-release.md#snp-accuracy) compares pulsar with two-step pipelines. In short, on
-full-depth HG002 data:
+full-depth HG002 data (ONT: HG004):
 
 - **PacBio Kinnex:** precision is higher and recall lower than with `minimap2 + bcftools`. At `DP >= 4`, recall is 59.8%
   against 83.9%.
-- **Illumina:** results are close to `STAR + bcftools`. RNA editing lowers precision for both at high coverage. On 1
-  million pairs, `--call-preset sensitive` raises SNP recall at `DP >= 4` from 30.9% to 54.9%, and lowers precision from
-  86.0% to 61.7%.
-- **ONT direct RNA:** at `DP >= 15`, SNP precision is 42.0% and recall 37.0%. On HG001, precision at `DP >= 4` is 52.6%.
-  pulsar reported 320 false indels on HG002 and 85 on HG001; in v0.26.0, indel F1 on HG002 was 0.026 at `DP >= 8`.
+- **Illumina:** results are close to `STAR + bcftools`. At `DP >= 4`, SNP precision is 61.3% on HG002 and 53.1% on HG001;
+  indel precision is only about 28% on both. Wrong bases at read ends caused 23% (HG002) and 44% (HG001) of the false SNVs
+  in v0.29.0 and no longer count. Of the remaining false SNVs on HG002, 44% lie at known RNA-editing sites (REDIportal).
+  On 1 million pairs with v0.29.0, `--call-preset sensitive` raised SNP recall at `DP >= 4` from 30.9% to 54.9%, and
+  lowered precision from 86.0% to 61.7%.
+- **ONT direct RNA:** at `DP >= 15`, SNP precision is 70.0% and recall 62.7% on HG004. On HG001, precision at `DP >= 4` is
+  52.6%. Indels are rarely found: F1 is 0.036 at `DP >= 8` on HG004, with 312 false indels at `DP >= 4` and 85 on HG001.
+  GIAB labels the HG004 file as HG002 ([details](../results/giab_ont_labels.md)).
 
 Variants in genes with little or no expression (`DP < 8`) cannot be called reliably from RNA-seq alone.
 
@@ -109,9 +118,16 @@ Variants in genes with little or no expression (`DP < 8`) cannot be called relia
 
 ### Short reads (`--out-vcf`)
 
+- **PCR duplicates are neither marked nor removed,** so copies of one molecule count as separate evidence. On full-depth
+  HG002, `samtools markdup` flags 68.8% of the pairs. This is an upper limit, because independent RNA molecules can look
+  the same. Removing them raises SNP precision at `DP >= 4` (v0.29.0: 55.1% to 82.0%), but loses 44% of the true SNVs.
+- **Read ends:** the outermost aligned base at each end of a read is no evidence for an SNV, so `DP` and `AD` can be lower
+  than in other tools, and SNVs covered by few reads can be missed.
 - **Indel length:** Only insertions and deletions of 1 to 15 bp are called.
-- **`FILTER=LowGQ`** marks rows with `GQ < 20`: an alternative allele is supported, but the genotype is uncertain. This
-  includes every indel with fewer than 8 informative fragments. Keep only `PASS` rows for a confident call set.
+- **`FILTER=LowGQ`** marks rows with a `GQ` below `--min-gq` (default 20; 12 with `--call-preset sensitive`, 30 with
+  `strict`): an alternative allele is supported, but the genotype is uncertain. This includes every indel with fewer
+  informative fragments than `--min-dp` (default 8). SNVs supported mostly by bases next to clipped ends are marked too,
+  also with a higher `GQ`. `--min-gq 0` turns the filter off. Keep only `PASS` rows for a confident call set.
 - **Heterozygous indels called `1/1`:** Reads that end near an indel cannot tell it from the reference. If most reference
   reads end there, the indel can be called `1/1` with `PASS` (3 of 14,856 heterozygous indels).
 - **SNVs next to an indel:** Reads that end close to an indel can show mismatches instead of a gap. Next to complex or
@@ -134,6 +150,14 @@ Variants in genes with little or no expression (`DP < 8`) cannot be called relia
 - **SNVs that create or extend a homopolymer (ONT):** Reads often lose a base in such a run. pulsar treats this as read
   error up to 5% of reads per base of the run. Heterozygous sites are recovered if the same reads link them to a phased
   variant. Others can be missed, or called `1/1` with a low `GQ`.
+- **Heterozygous SNVs without a linked variant (`hifi`):** need at least 5 reads, or 4 with `--call-preset sensitive`, and
+  the variant in half of them (3 reads from a depth of 5). Possible A-to-I editing sites need 6 reads, else they are
+  marked `RNA_EDIT`. If the strand of the gene rules out editing, the 6 reads are not needed.
+  `GQ` compares genotypes only and does not say how likely the variant is real. At 4 or 5 reads it is 20 to 29, yet 4% to
+  7% of these calls are false (HG001, HG002, HG005), and 8% to 14% with `--call-preset sensitive`. Filter by `DP` if this
+  matters.
+- **RNA editing and `phasing.min_edge_r2`:** links to `A>G`/`T>C` sites need `r² >= 0.65`, also if the setting is lower, as
+  with `--call-preset sensitive`. Editing sites on the same reads can still support each other and pass as phased variants.
 - **Homozygous calls need evidence:** `1/1` needs at least 5 informative reads with `hifi` and 8 with `ont-cdna`, and no
   sign of a second haplotype. Possible RNA-editing sites inside an editing motif also need 18 reads with `ont-cdna`, all
   showing the variant. Since v0.28.0, `ont-drna` uses base qualities instead of a fixed read count. In simulations with
@@ -149,7 +173,8 @@ Variants in genes with little or no expression (`DP < 8`) cannot be called relia
 - **Do not filter `1/1` calls by `GQ`.** RNA alone cannot rule out a heterozygote with one silent allele, so `GQ` stays
   low: at most 16 at 40 reads, 20 at 100, 23 at 200, and 32 at 1,500. It is capped at 10 if several reads differ from the
   alternative allele by one inserted or deleted base, and an intron over the site can lower it to 1. Use `QUAL` to judge
-  whether a variant is present.
+  whether a variant is present. Exception: homozygous sites with several deviating reads, which v0.29.0 left out.
+  They have `GQ` 1, and 15% to 25% of them are false, mostly with `QUAL` 99 too.
 - **Heterozygotes called `1/1`:** This happens if RNA does not show the other allele, for example because of a silent
   allele, exon skipping, or a transcript that ends before the site. With ONT, it also happens when two short deletions of
   similar length lie opposite each other at a 75:25 ratio (10 of 36 sites at 40 reads). All such calls had `GQ <= 16`.
@@ -160,6 +185,10 @@ Variants in genes with little or no expression (`DP < 8`) cannot be called relia
 
 ## Allele-specific expression
 
+- **Read ends count with a genotyped `--vcf`,** unlike in `--out-vcf` and `--ase-from-calls`. They are 1% (HG002) and 2%
+  (HG001) of the allele counts. Ignoring them did not change the mean share of the alternative allele (0.501 and 0.503).
+  It moved the share by 0.1 to 0.2 percentage points at SNPs between `A`/`T` and `C`/`G`, in opposite directions, and made
+  no gene significant (FDR < 0.05) in either sample.
 - **Highly variable genes:** The model allows for imbalance in many genes, but a gene with extreme technical variation can
   still give a false call. Confirm important results with replicates or DNA.
 - **Few covered genes:** With fewer than 5 genes at a depth of 5 or more, the dispersion cannot be estimated. pulsar

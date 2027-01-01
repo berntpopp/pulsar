@@ -206,6 +206,20 @@ fn same_locus(a: &LongReadAlignment, b: &LongReadAlignment) -> bool {
     a.chrom_id == b.chrom_id && a.is_rc == b.is_rc && a.start < b.end && b.start < a.end
 }
 
+/// The candidate of `cands` that covers the most of the read at the locus of `c`, else `c`. In gene
+/// families few seeds are left without the annotation, and a sparse chain would lose on its clips and
+/// gaps. A candidate with fewer than `min_junctions` is not taken: on a noisy read an intronless
+/// processed copy has fewer errors only because it has no junctions to get wrong.
+fn fullest_at_locus(cands: &[Cand], c: Cand, min_junctions: usize) -> Cand {
+    let q_len = |a: &LongReadAlignment| a.q_end.saturating_sub(a.q_start);
+    let full = cands
+        .iter()
+        .filter(|(a, _)| same_locus(a, &c.0) && q_len(a) >= q_len(&c.0))
+        .filter(|(a, _)| a.junctions.len() >= min_junctions)
+        .max_by_key(|(a, _)| q_len(a));
+    full.cloned().unwrap_or(c)
+}
+
 /// Picked alignment (`(aln, pre_cigar_q_len, cigar_ready)`), runner-up score for `MAPQ`, and the
 /// query span `(q_start, q_end)` of the chain-score winner before any switch.
 pub(crate) type Picked = (
@@ -266,6 +280,7 @@ pub(crate) fn pick_with_blind_check(
             Some((a.cand, lead))
         };
         if let Some((cand, ld)) = picked {
+            let cand = fullest_at_locus(&cands, cand, win.junctions.len());
             if let Some(prev) = others.iter_mut().find(|(p, _)| same_locus(&p.0, &cand.0)) {
                 prev.1 = prev.1.max(ld);
             } else {
@@ -595,5 +610,53 @@ mod tests {
         .0
         .expect("tied winner");
         assert_eq!((tied_aln.start, tied_aln.num_hits), (100, 2));
+    }
+
+    /// A proposal chained from few seeds is compared by the full candidate of its locus, so the exact
+    /// copy wins over a diverged one with the higher chain score.
+    #[test]
+    fn partial_proposal_is_compared_by_the_full_candidate_of_its_locus() {
+        let mut x = 0x2545_F491u32;
+        let mut ref_seq: Vec<u8> = (0..1_500)
+            .map(|_| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                b"ACGT"[(x >> 30) as usize]
+            })
+            .collect();
+        // Exact copy: two exons. Diverged copy at 100: no intron, one mismatch.
+        ref_seq[680..682].copy_from_slice(b"GT");
+        ref_seq[998..1_000].copy_from_slice(b"AG");
+        let read = [&ref_seq[600..680], &ref_seq[1_000..1_080]].concat();
+        ref_seq[100..260].copy_from_slice(&read);
+        ref_seq[140] = if ref_seq[140] == b'A' { b'T' } else { b'A' };
+        let idx = VariantSplicedIndex::build(
+            &[IndexContig {
+                name: "c1".into(),
+                seq: ref_seq,
+            }],
+            &[],
+            &[],
+        );
+        // The proposal has seeds in the second exon only.
+        let mut partial = make_cand(1_000, 1_080, 30, false);
+        (partial.0.q_start, partial.0.q_end, partial.1[0].r_pos) = (80, 160, 80);
+        let mut full = make_cand(600, 1_080, 45, false);
+        full.0.q_end = 160;
+        full.1.extend_from_slice(&partial.1);
+        // `full` has no junctions yet: it does not stand in for a winner with one.
+        let kept = fullest_at_locus(core::slice::from_ref(&full), partial.clone(), 1);
+        assert_eq!(kept.0.start, 1_000);
+        let alt = Alt {
+            cand: partial,
+            score: 30,
+            runner_up: 10,
+            next: None,
+        };
+        let cands = vec![make_cand(100, 260, 50, false), full];
+        let cfg = AlignConfig::default();
+        let picked =
+            pick_with_blind_check(&idx, (&read, &mut None), cands, vec![alt], (&cfg, true));
+        let (aln, ..) = picked.0.expect("winner");
+        assert_eq!((aln.start, aln.end, aln.nm), (600, 1_080, 0));
     }
 }

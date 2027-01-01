@@ -5,6 +5,7 @@ Input: a `pulsar smoke h9` run directory built with the #343 instrumentation (PU
 would-be-dropped singletons R2=-1 instead of GQ=0, see results/H9A_singleton_gate_and_rna_edit.md).
 Joins HG002_pulsar_phased.vcf with hap.py's per-record TP/FP decisions (HG002_happy.vcf.gz) and
 re-applies each gate offline; tune on odd autosomes, hold out even ones + X.
+The #343 runs pooled an HG004 file (GM24385) into the HG002 reads, see results/giab_ont_labels.md.
 Usage: python3 -I h9a_singleton_gate_sweep.py <run>/results/raw > sweep.tsv
 """
 import gzip, math, sys

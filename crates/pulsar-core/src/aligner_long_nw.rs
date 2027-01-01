@@ -21,6 +21,8 @@ pub(crate) struct NwScratch {
     pub(crate) curr_dp_i16: Vec<i16>,
     pub(crate) tb: Vec<u8>,
     pub(crate) c_los: Vec<usize>,
+    /// Final score at or below which the fill stops early (see [`lost_cause`]); `None`: never.
+    pub(crate) floor: Option<i32>,
 }
 
 /// Cap retained `tb` buffer per worker thread so giant outlier reads do not pin RAM.
@@ -127,8 +129,47 @@ fn banded_spliced_nw_with_scratch(
     s.qm.extend(qm_in.iter().map(u8::to_ascii_uppercase));
     s.tm.clear();
     s.tm.extend(tm_in.iter().map(u8::to_ascii_uppercase));
-    let band = band_width(rows, cols);
-    let b_stride = (2 * band + 3).min(cols + 3);
+    let (wide, skew) = (band_width(rows, cols), rows.abs_diff(cols));
+    let best = 2 * (to_i32(rows.min(cols)) - to_i32(skew));
+    let mut margin = NARROW_MARGIN;
+    let (score, b_stride) = loop {
+        // Rounded up: a row is then whole 16-lane chunks and one cell.
+        let band = ((skew + margin + 7) & !7).min(wide);
+        // A path that leaves the band has more than `band - skew` inserted and deleted bases beyond
+        // the `skew` ones of every path. A cell that differs from the wide band's depends on such a
+        // path, so above this score the whole traceback is that of the wide band.
+        let limit = best - 6 * to_i32(band.saturating_sub(skew) + 1);
+        s.floor = (band < wide).then_some(limit);
+        let b_stride = (2 * band + 3).min(cols + 3);
+        let score = fill_band(s, band, b_stride);
+        if band == wide || score > limit {
+            break (score, b_stride);
+        }
+        margin = usize::try_from((best - score) >> 2).unwrap_or(wide);
+        if 2 * margin > wide {
+            margin = wide; // little to save, and a second failure would cost a third pass
+        }
+    };
+    *dp_score += score;
+    let ops = trace_spliced_nw_ops((rows, cols), (&s.tb, &s.c_los, b_stride));
+    if s.tb.capacity() > MAX_RETAINED_TB_BYTES {
+        s.tb.clear();
+        s.tb.shrink_to(MAX_RETAINED_TB_BYTES);
+    }
+    ops
+}
+
+/// Band half-width beyond `|rows - cols|` tried first; enough for reads that lose less than 150
+/// points to errors.
+const NARROW_MARGIN: usize = 24;
+
+fn to_i32(n: usize) -> i32 {
+    i32::try_from(n).unwrap_or(i32::MAX >> 4)
+}
+
+/// Fill the DP in `band` and return the end score (an estimate `<= s.floor` if it stopped early).
+fn fill_band(s: &mut NwScratch, band: usize, b_stride: usize) -> i32 {
+    let (rows, cols) = (s.qm.len(), s.tm.len());
     let tb_len = (rows + 1) * b_stride;
     if s.tb.len() < tb_len {
         s.tb.resize(tb_len, 0);
@@ -137,13 +178,23 @@ fn banded_spliced_nw_with_scratch(
     s.c_los.clear();
     s.c_los.resize(rows + 1, 0);
     s.tb[1..=cols.min(band)].fill(2);
-    *dp_score += run_rows_score(s, band, b_stride);
-    let ops = trace_spliced_nw_ops((rows, cols), (&s.tb, &s.c_los, b_stride));
-    if s.tb.capacity() > MAX_RETAINED_TB_BYTES {
-        s.tb.clear();
-        s.tb.shrink_to(MAX_RETAINED_TB_BYTES);
-    }
-    ops
+    run_rows_score(s, band, b_stride)
+}
+
+/// Every 32 rows from row 64 on: the end score if the rest of the read has as many errors as the
+/// rows so far, whose best score is `row_max`, if that is not above `floor`. A wrong guess costs a
+/// second fill, never the result.
+pub(crate) fn lost_cause(
+    floor: Option<i32>,
+    (r, rows): (usize, usize),
+    row_max: impl FnOnce() -> Option<i32>,
+) -> Option<i32> {
+    let floor = floor.filter(|_| r >= 64 && r.trailing_zeros() >= 5)?;
+    let (done, all) = (to_i32(r), to_i32(rows));
+    #[expect(clippy::integer_division, reason = "estimate")]
+    let per_32_rows = (2 * done - row_max()?) * 32 / done;
+    let score = 2 * all - per_32_rows.saturating_mul(all >> 5);
+    (score <= floor).then_some(score)
 }
 
 /// Shared row loop inlined into both the hoisted AVX2 runner and the scalar fallback.
@@ -188,6 +239,11 @@ pub(crate) fn run_nw_rows(
             (prev_tb, row_tb),
             (&s.tm, c_hi),
         );
+        let row_max = || s.curr_dp[c_lo..=c_hi].iter().max().copied();
+        if let Some(score) = lost_cause(s.floor, (r, rows), row_max) {
+            s.prev_dp[cols] = score;
+            return;
+        }
         prev_hi = c_hi;
         std::mem::swap(&mut s.prev_dp, &mut s.curr_dp);
     }
@@ -468,6 +524,18 @@ mod tests {
             assert_eq!(ops, per_cell(&read, &tgt, &mut oracle), "case {i}");
             assert_eq!(score, oracle, "case {i}");
         }
+    }
+
+    /// Two copies of a repeat, where the path between them leaves the narrow band and ties with the best
+    /// one inside it. The limit has 8 points to spare: lowered by 9, this read gets the other path.
+    #[test]
+    fn narrow_band_matches_the_full_band_in_repeats() {
+        let read = b"AGGGTTGCCCCGTCATCGCTGGGTTAGGGTTGCCCCGTCATCGCTGGGTTACGGTTGCCCGCTAATGTCTTTGTTAAGAATGGCTGATGATGACTCTACGTAGCATGGTT";
+        let tgt = b"AGGGTTGCCCCGTCATCGCTGGGTTACGGTTGCCCGCTAATGTCTTTGTTAAGAATGGCTGATGATGACTCTACGTAGCATGGTTGTTGATTACTCTACGTAGCATCCTT";
+        let (mut score, mut oracle) = (0, 0);
+        let ops = banded_spliced_nw(read, tgt, &mut score);
+        assert_eq!(ops, per_cell(read, tgt, &mut oracle));
+        assert_eq!(score, oracle);
     }
 
     /// Joining split gaps keeps a valid alignment, and the score it adds is the score it gains.

@@ -1,5 +1,7 @@
 # pulsar `v0.27` Cascade Lake Long-Read (`P3.2`) & `#403` Cluster Validation Report
 
+> **Correction (2027-01-01):** the full-depth "HG002" ONT direct RNA file on this page (GM24385) holds HG004 reads, so its accuracy scores used the wrong truth. See [`giab_ont_labels.md`](giab_ont_labels.md); the numbers below are unchanged.
+
 - **Evaluated Commit (`v0.27`):** `de904e708649d1dbd6be3725ae9a046e9b07b4c3` (`de904e7`)
 - **Baseline Commit (`v0.26.0`):** `0370efd3f1bb7ca2b1f8a0fd9a39ba8b6027e54e` (`0370efd`; binary built from `65784e32ee86a82ec07c360e332262dc5dcb7c3d` which has zero `crates/` diff vs `0370efd`, plus Arm 1 built directly from `git archive 0370efd`)
 - **Cluster Hardware:** Intel Xeon Cascade Lake HPC compute nodes (`-C cascadelake`, Slurm `short` partition, `16` threads unless noted)

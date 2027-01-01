@@ -550,7 +550,8 @@ HG002\tchr22\ttruth\tquery\tt.vcf\tq.vcf\t42\t850\t800\t12\t0.0150\t8/2\t0.0125\
         }
     }
 
-    /// The committed `H9A` numbers pass; the same numbers with too few phased pairs must not.
+    /// The `v0.12.0` `H9A` counts pass the gate; the same counts with too few phased pairs must not.
+    /// A third of those reads were `HG004` (`results/giab_ont_labels.md`): this tests the gate only.
     #[test]
     fn h9a_gate_needs_assessed_phase_pairs() {
         let happy = HappySummaryMetrics {

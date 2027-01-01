@@ -23,7 +23,7 @@ use crate::bam_write::{
 use crate::error::IoError;
 use crate::fasta::ContigView;
 use crate::fastq::FastqPair;
-use crate::ga4gh::extract_rg_id;
+use crate::ga4gh::RecordStyle;
 use crate::partial_file::OutputFile;
 use crate::spill::{GROUP, GROUPS_PER_WRITE, RunWriter, SpillRuns, gzip_member, push_run_entry};
 
@@ -38,7 +38,6 @@ pub struct SortingBamWriter {
     out: StreamingBamWriter<OutputFile>,
     bam_path: PathBuf,
     n_refs: usize,
-    rg_id: Option<String>,
     spill_pairs: usize,
     pairs: Vec<FastqPair>,
     mates: Vec<MatePair>,
@@ -52,7 +51,7 @@ struct RunJob {
     pairs: Vec<FastqPair>,
     mates: Vec<MatePair>,
     base: u64,
-    rg_id: Option<String>,
+    style: RecordStyle,
 }
 
 impl SortingBamWriter {
@@ -85,7 +84,6 @@ impl SortingBamWriter {
             out,
             bam_path: path.to_path_buf(),
             n_refs: contigs.len(),
-            rg_id: rg_and_cl.0.and_then(extract_rg_id),
             spill_pairs: spill_pairs.max(1),
             pairs: Vec::new(),
             mates: Vec::new(),
@@ -99,6 +97,13 @@ impl SortingBamWriter {
     #[must_use]
     pub fn with_bai(mut self, enabled: bool) -> Self {
         self.bai = enabled.then(|| BaiBuilder::new(self.n_refs));
+        self
+    }
+
+    /// Give uniquely mapped reads this `MAPQ` (`--mapq-unique`).
+    #[must_use]
+    pub const fn with_mapq_unique(mut self, mapq: Option<u8>) -> Self {
+        self.out.style.mapq_unique = mapq;
         self
     }
 
@@ -161,7 +166,7 @@ impl SortingBamWriter {
             pairs: std::mem::replace(&mut self.pairs, Vec::with_capacity(cap)),
             mates: std::mem::replace(&mut self.mates, Vec::with_capacity(cap)),
             base: self.next_index,
-            rg_id: self.rg_id.clone(),
+            style: self.out.style.clone(),
         };
         self.next_index += u64::try_from(job.pairs.len()).map_err(io::Error::other)?;
         self.spill.spill(background, move |w| job.write(w))
@@ -172,11 +177,11 @@ impl RunJob {
     /// Sort, encode and write the run; the buffer is freed here, off the caller's thread.
     fn write(self, w: &mut RunWriter) -> io::Result<()> {
         let data = (self.pairs.as_slice(), self.mates.as_slice());
-        let (base, rg) = (self.base, self.rg_id.as_deref());
+        let (base, style) = (self.base, &self.style);
         for sup in chunk_records(data.0, data.1).chunks(GROUP * GROUPS_PER_WRITE) {
             for bytes in sup
                 .par_chunks(GROUP)
-                .map(|c| encode_run_group(c, data, base, rg))
+                .map(|c| encode_run_group(c, data, base, style))
                 .collect::<io::Result<Vec<_>>>()?
             {
                 w.write_all(&bytes)?;
@@ -191,12 +196,12 @@ fn encode_run_group(
     recs: &[(usize, bool)],
     data: (&[FastqPair], &[MatePair]),
     base: u64,
-    rg_id: Option<&str>,
+    style: &RecordStyle,
 ) -> io::Result<Vec<u8>> {
     let (mut out, mut scratch) = (Vec::new(), BamScratch::default());
     for &(i, is_r2) in recs {
         scratch.rec.clear();
-        encode_bam_record(&mut scratch, data, (i, is_r2), rg_id);
+        encode_bam_record(&mut scratch, data, (i, is_r2), style);
         let (chrom, pos) = record_position(data.1, i, is_r2);
         let index = base + u64::try_from(i).map_err(io::Error::other)?;
         push_run_entry(&mut out, (chrom, pos, index, is_r2), &scratch.rec)?;
@@ -215,8 +220,10 @@ fn compress_group(g: &Group, want_bai: bool) -> io::Result<(Vec<u8>, Vec<RecSpan
 mod tests {
     use super::*;
     use crate::bam_min::write_paired_bam_file_with_rg_and_cl;
+    use crate::bam_write::encode_bam_header_bytes;
     use crate::fasta::FastaContig;
     use crate::partial_file::is_special_file;
+    use flate2::read::MultiGzDecoder;
     use pulsar_core::aligner::MateAlignment;
     use pulsar_core::config::sha256_hex;
     use pulsar_core::index::rayon;
@@ -331,6 +338,39 @@ mod tests {
         Ok(())
     }
 
+    /// The `MAPQ` byte of every record, from memory and from merged runs.
+    #[test]
+    fn mapq_unique_replaces_the_mapq_of_reads_with_one_place() -> io::Result<()> {
+        let (pairs, mut mates) = fixture();
+        mates[0].0.as_mut().expect("mapped").nh = 2;
+        let (path, rg) = (tmp("mapq"), (None, None));
+        let mut expected: Vec<u8> = (pairs.iter().zip(&mates))
+            .flat_map(|(p, (a, b))| [Some(a), (!p.r2.is_unpaired()).then_some(b)])
+            .flatten()
+            .map(|m| (m.as_ref()).map_or(0, |m| if m.nh > 1 { 3 } else { 255 }))
+            .collect();
+        expected.sort_unstable();
+        for spill in [3, 1_000] {
+            let w = SortingBamWriter::create(&path, &contigs(), rg, spill);
+            let mut w = (w.map_err(io::Error::other)?).with_mapq_unique(Some(255));
+            for (p, m) in pairs.chunks(3).zip(mates.chunks(3)) {
+                w.push(&mut p.to_vec(), m)?;
+            }
+            w.finish()?;
+            let mut bam = Vec::new();
+            MultiGzDecoder::new(std::fs::File::open(&path)?).read_to_end(&mut bam)?;
+            let header = encode_bam_header_bytes(&contigs(), None, None).len();
+            let (mut pos, mut mapqs) = (header, Vec::new());
+            while let Some(size) = bam.get(pos..pos + 4) {
+                mapqs.push(bam[pos + 13]);
+                pos += 4 + u32::from_le_bytes([size[0], size[1], size[2], size[3]]) as usize;
+            }
+            mapqs.sort_unstable();
+            assert_eq!(mapqs, expected, "spill_pairs = {spill}");
+        }
+        std::fs::remove_file(&path)
+    }
+
     #[test]
     fn background_runs_finish_in_a_one_thread_pool() -> io::Result<()> {
         // The only worker waits for its own spawned run task: it must run it, not block on it.
@@ -352,7 +392,7 @@ mod tests {
         let bam = write_sorted(&p, 2)?;
         let _ = std::fs::remove_file(&p);
         let mut raw = Vec::new();
-        flate2::read::MultiGzDecoder::new(bam.as_slice()).read_to_end(&mut raw)?;
+        MultiGzDecoder::new(bam.as_slice()).read_to_end(&mut raw)?;
         let text = String::from_utf8_lossy(&raw[..300]);
         assert!(text.contains("SO:coordinate") && !text.contains("SO:unsorted"));
         let l_text = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]) as usize;

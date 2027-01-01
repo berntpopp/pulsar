@@ -2,12 +2,9 @@
 
 use std::fmt::Write as _;
 
-use crate::short_vcf::ShortVcfRecord;
+use crate::short_vcf::{ShortVcfConfig, ShortVcfRecord};
 
 const VCF_HEADER_BODY: &str = concat!(
-    "##FILTER=<ID=PASS,Description=\"All filters passed\">\n",
-    "##FILTER=<ID=RNA_EDIT,Description=\"Suspected APOBEC/ADAR RNA-editing site\">\n",
-    "##FILTER=<ID=LowGQ,Description=\"GQ is below 20: the genotype is uncertain\">\n",
     "##INFO=<ID=DP,Number=1,Type=Integer,Description=\"Informative read depth\">\n",
     "##INFO=<ID=AF,Number=A,Type=Float,Description=\"Observed alternate allele fraction\">\n",
     "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n",
@@ -17,9 +14,9 @@ const VCF_HEADER_BODY: &str = concat!(
     "##FORMAT=<ID=PL,Number=G,Type=Integer,Description=\"Normalized Phred-scaled likelihoods for genotypes in VCF order (0/0,0/1,1/1; then 0/2,1/2,2/2 with two ALT alleles)\">\n",
 );
 
-/// The meta lines and the `#CHROM` line.
+/// The meta lines and the `#CHROM` line; `min_gq` is the limit of `FILTER=LowGQ`.
 #[must_use]
-pub fn short_read_vcf_header(contigs: &[(String, usize)], sample_name: &str) -> String {
+pub fn short_read_vcf_header(contigs: &[(String, usize)], sample_name: &str, min_gq: u8) -> String {
     let sample = match sample_name.trim() {
         "" => "SAMPLE",
         s => s,
@@ -34,7 +31,10 @@ pub fn short_read_vcf_header(contigs: &[(String, usize)], sample_name: &str) -> 
     }
     let _ = writeln!(
         s,
-        "{VCF_HEADER_BODY}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample}"
+        "##FILTER=<ID=PASS,Description=\"All filters passed\">\n\
+         ##FILTER=<ID=RNA_EDIT,Description=\"Suspected APOBEC/ADAR RNA-editing site\">\n\
+         ##FILTER=<ID=LowGQ,Description=\"GQ is below {min_gq}: the genotype is uncertain\">\n\
+         {VCF_HEADER_BODY}#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample}"
     );
     s
 }
@@ -87,14 +87,15 @@ pub fn append_short_read_vcf_rows(
     }
 }
 
-/// Format coordinate-sorted [`ShortVcfRecord`] calls as a standards-compliant `VCFv4.2` document.
+/// Format coordinate-sorted [`ShortVcfRecord`] calls, made with the default limits, as a
+/// standards-compliant `VCFv4.2` document.
 #[must_use]
 pub fn format_short_read_vcf(
     records: &[ShortVcfRecord],
     contigs: &[(String, usize)],
     sample_name: &str,
 ) -> String {
-    let mut s = short_read_vcf_header(contigs, sample_name);
+    let mut s = short_read_vcf_header(contigs, sample_name, ShortVcfConfig::default().min_gq);
     s.reserve(records.len() * 80);
     append_short_read_vcf_rows(&mut s, records, contigs);
     s

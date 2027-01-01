@@ -1,5 +1,7 @@
 # H9A — Issue `#346`: homozygous-ALT SNVs rejected by the RNA-modification motif guard
 
+> **Correction (2027-01-01):** one of the three pooled "HG002" ONT direct RNA files on this page (GM24385) holds HG004 reads, so the accuracy scores mix mother and son. See [`giab_ont_labels.md`](giab_ont_labels.md); the numbers below are unchanged.
+
 - **Branch:** `fix/gh-phasing-346` off `a56c67e` (v0.19.0). Fix commit: `f87e8b0`.
 - **Data / oracle / protocol:** as in [`H9A_phasing_issues.md`](H9A_phasing_issues.md): GIAB `HG002` ONT dRNA, 3 × 25k reads,
   GRCh38 no-alt + GENCODE v46, truth `v4.2.1` restricted to `HG002_callable_dp4.bed`, `hap.py --engine vcfeval` (PASS rows),

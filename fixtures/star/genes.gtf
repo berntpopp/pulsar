@@ -1,0 +1,17 @@
+chrA	fixture	exon	6001	6600	.	+	.	gene_id "G5"; transcript_id "G5.1";
+chrA	fixture	exon	1001	1200	.	+	.	gene_id "G1"; transcript_id "G1.1";
+chrA	fixture	exon	1501	1700	.	+	.	gene_id "G1"; transcript_id "G1.1";
+chrA	fixture	exon	2001	2300	.	+	.	gene_id "G1"; transcript_id "G1.1";
+chrB	fixture	exon	501	1100	.	+	.	gene_id "G8"; transcript_id "G8.1";
+chrA	fixture	exon	3001	3300	.	-	.	gene_id "G2"; transcript_id "G2.1";
+chrA	fixture	exon	3601	3900	.	-	.	gene_id "G2"; transcript_id "G2.1";
+chrA	fixture	exon	6301	6900	.	+	.	gene_id "G6"; transcript_id "G6.1";
+chrA	fixture	exon	4801	5300	.	-	.	gene_id "G4"; transcript_id "G4.1";
+chrA	fixture	exon	4501	5000	.	+	.	gene_id "G3"; transcript_id "G3.1";
+chrA	fixture	exon	7501	8000	.	.	.	gene_id "G7"; transcript_id "G7.1";
+chrA	fixture	exon	9001	9600	.	+	.	gene_id "G8A"; transcript_id "G8A.1";
+chrA	fixture	exon	11001	11200	.	+	.	gene_id "G9"; transcript_id "G9.1";
+chrA	fixture	exon	11501	11700	.	+	.	gene_id "G9"; transcript_id "G9.1";
+chrA	fixture	exon	12001	12200	.	+	.	gene_id "G10"; transcript_id "G10.1";
+chrA	fixture	exon	12501	12700	.	+	.	gene_id "G10"; transcript_id "G10.1";
+chrB	fixture	exon	1501	2000	.	-	.	gene_id "G11"; transcript_id "G11.1";

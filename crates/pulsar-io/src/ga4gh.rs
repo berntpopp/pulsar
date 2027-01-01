@@ -1,12 +1,14 @@
 //! `GA4GH` `refget` v2.0 (`sha512t24u`), `SAM` v1.6, and `VRS` v1.3 / `VCF` v4.3 standards module.
 // loc-allow: GA4GH refget/SAM/VRS/VCF/FRASER formatters and unit tests
 
+use std::collections::BTreeSet;
 use std::fmt::Write;
 
 use pulsar_core::aligner::{HOM_ALT_FLAG, IndexSnp, MateAlignment};
 use pulsar_core::index::rayon::prelude::*;
+use pulsar_core::junction_learn::paralog_flank_sig;
 use pulsar_core::seq::PackedRead2Bit;
-use pulsar_core::splicing::{Fraser2CohortOutlier, SpliceStrand};
+use pulsar_core::splicing::{AMBIGUOUS_UNKNOWN, Fraser2CohortOutlier, SpliceStrand};
 use serde::{Deserialize, Serialize};
 
 use crate::fasta::ContigView;
@@ -317,6 +319,32 @@ pub fn format_sam_header<C: ContigView>(contigs: &[C], program_version: &str) ->
         .replace("\tDS:ga4gh:", "\tAN:ga4gh:")
 }
 
+/// Run options that change every SAM/BAM record.
+#[derive(Debug, Clone, Default)]
+pub struct RecordStyle {
+    /// `RG:Z` of every record.
+    pub rg_id: Option<String>,
+    /// `MAPQ` of uniquely mapped reads (`NH:i:1`) instead of the Phred-scaled one.
+    pub mapq_unique: Option<u8>,
+}
+
+impl RecordStyle {
+    /// For the header line `read_group`.
+    #[must_use]
+    pub fn new(read_group: Option<&str>, mapq_unique: Option<u8>) -> Self {
+        Self {
+            rg_id: read_group.and_then(extract_rg_id),
+            mapq_unique,
+        }
+    }
+
+    pub(crate) fn mapq(&self, m: &MateAlignment) -> u8 {
+        self.mapq_unique
+            .filter(|_| m.nh <= 1)
+            .unwrap_or_else(|| m.mapq())
+    }
+}
+
 /// Append both `R1` and `R2` `GA4GH` `SAM` v1.6 lines for a paired-end [`FastqPair`] to `out`.
 pub fn append_paired_sam_records(
     out: &mut String,
@@ -324,22 +352,22 @@ pub fn append_paired_sam_records(
     mates: (Option<&MateAlignment>, Option<&MateAlignment>),
     chrom_names: &[&str],
 ) {
-    append_paired_sam_records_with_rg(out, pair, mates, chrom_names, None);
+    append_paired_sam_records_with_style(out, pair, mates, chrom_names, &RecordStyle::default());
 }
 
-/// Append `GA4GH` `SAM` v1.6 lines (`R1`+`R2` for paired-end, single record for single-end) with optional `RG:Z:<id>`.
-pub fn append_paired_sam_records_with_rg(
+/// Append `GA4GH` `SAM` v1.6 lines (`R1`+`R2` for paired-end, single record for single-end) in `style`.
+pub fn append_paired_sam_records_with_style(
     out: &mut String,
     p: &FastqPair,
     (m1, m2): (Option<&MateAlignment>, Option<&MateAlignment>),
     chrom_names: &[&str],
-    rg_id: Option<&str>,
+    style: &RecordStyle,
 ) {
     let (s1, s2) = long_mate_seqs(p);
     if p.r2.is_unpaired() && m2.is_none() {
         append_one_mate_sam(
             out,
-            (&p.id, None, rg_id),
+            (&p.id, None, style),
             (&p.r1, s1, &p.q1),
             (m1, None),
             chrom_names,
@@ -348,14 +376,14 @@ pub fn append_paired_sam_records_with_rg(
     }
     append_one_mate_sam(
         out,
-        (&p.id, Some(true), rg_id),
+        (&p.id, Some(true), style),
         (&p.r1, s1, &p.q1),
         (m1, m2),
         chrom_names,
     );
     append_one_mate_sam(
         out,
-        (&p.id, Some(false), rg_id),
+        (&p.id, Some(false), style),
         (&p.r2, s2, &p.q2),
         (m2, m1),
         chrom_names,
@@ -429,12 +457,15 @@ fn push_sam_seq_and_qual(
 
 fn append_one_mate_sam(
     out: &mut String,
-    (qname, mate_role, rg_id): (&str, Option<bool>, Option<&str>),
+    (qname, mate_role, style): (&str, Option<bool>, &RecordStyle),
     (read, raw, qual): (&PackedRead2Bit, Option<&[u8]>, &[u8]),
     (this_mate, other_mate): (Option<&MateAlignment>, Option<&MateAlignment>),
     chrom_names: &[&str],
 ) {
-    let read_len = raw.map_or(usize::from(read.len), <[u8]>::len);
+    let (rg_id, read_len) = (
+        style.rg_id.as_deref(),
+        raw.map_or(usize::from(read.len), <[u8]>::len),
+    );
     let mut flag: u16 = mate_role.map_or(0x0000, |f| if f { 0x0041 } else { 0x0081 });
     let Some(m) = this_mate else {
         let (rname, pos, rnext, pnext) = if let Some(o) = other_mate {
@@ -464,7 +495,7 @@ fn append_one_mate_sam(
         resolve_mate_sam_fields(m, other_mate, mate_role, &mut flag, chrom_names);
     let rname = chrom_names.get(usize::from(m.chrom_id)).map_or("*", |&s| s);
     let pos = m.start_pos() + 1;
-    let (mapq, nh) = (m.mapq(), m.nh.max(1));
+    let (mapq, nh) = (style.mapq(m), m.nh.max(1));
     let _ = write!(out, "{qname}\t{flag}\t{rname}\t{pos}\t{mapq}\t");
     push_mate_cigar(out, m, read_len);
     let _ = write!(out, "\t{rnext}\t{pnext}\t{tlen}\t");
@@ -605,6 +636,9 @@ pub struct Fraser2SpliceRecord {
     pub p_value: f64,
     pub padj_fdr: f64,
     pub nearest_variant: Option<PhasedVrsVariant>,
+    /// Same label for the copies of a junction in near-identical genes, in every sample.
+    #[serde(default)]
+    pub paralog_group: Option<String>,
 }
 
 fn find_nearest_vrs_variant<C: ContigView>(
@@ -659,6 +693,32 @@ fn find_nearest_vrs_variant<C: ContigView>(
     })
 }
 
+/// Labels of junctions with the same flanking exon bases, if a read fits two places there.
+/// `splice-screen` pools them for the whole cohort: one sample is too little to decide.
+fn paralog_labels<C: ContigView>(
+    contigs: &[C],
+    outliers: &[Fraser2CohortOutlier],
+) -> Vec<Option<String>> {
+    let sigs: Vec<_> = outliers
+        .iter()
+        .map(|o| {
+            let key = o.row.key;
+            let seq = contigs.get(usize::from(key.chrom_id()))?.contig_seq();
+            paralog_flank_sig(seq, key.donor_pos(), key.acceptor_pos())
+        })
+        .collect();
+    let ambiguous: BTreeSet<_> = (sigs.iter().zip(outliers))
+        .filter(|(_, o)| !matches!(o.row.ambiguous_split, 0 | AMBIGUOUS_UNKNOWN))
+        .filter_map(|(sig, _)| *sig)
+        .collect();
+    sigs.into_iter()
+        .map(|sig| {
+            sig.filter(|sig| ambiguous.contains(sig))
+                .map(|(l, r)| format!("{l:012x}{r:012x}"))
+        })
+        .collect()
+}
+
 /// Pair `FRASER 2.0` cohort splice outliers with `GA4GH VRS` v1.3 variants.
 #[must_use]
 pub fn build_fraser2_records<C: ContigView>(
@@ -683,7 +743,8 @@ pub fn build_fraser2_records<C: ContigView>(
     };
     outliers
         .iter()
-        .map(|o| {
+        .zip(paralog_labels(contigs, outliers))
+        .map(|(o, paralog_group)| {
             let key = o.row.key;
             let cid = usize::from(key.chrom_id());
             let chrom = contigs
@@ -717,6 +778,7 @@ pub fn build_fraser2_records<C: ContigView>(
                 p_value: o.p_value,
                 padj_fdr: o.padj_fdr,
                 nearest_variant,
+                paralog_group,
             }
         })
         .collect()
@@ -726,7 +788,7 @@ pub fn build_fraser2_records<C: ContigView>(
 #[must_use]
 pub fn format_fraser2_tsv(records: &[Fraser2SpliceRecord]) -> String {
     let mut out = String::from(
-        "sample_id\tchrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\ttotal_denom\tjaccard\tcohort_mean_jaccard\tdelta_jaccard\tz_score\tp_value\tpadj_fdr\tvcf_variant\tvrs_sequence_id\tu_donor\tu_acceptor\tn_split_ambiguous\n",
+        "sample_id\tchrom\tdonor_0b\tacceptor_0b\tstrand\tn_split\tu_nonsplit\ttotal_denom\tjaccard\tcohort_mean_jaccard\tdelta_jaccard\tz_score\tp_value\tpadj_fdr\tvcf_variant\tvrs_sequence_id\tu_donor\tu_acceptor\tn_split_ambiguous\tparalog_group\n",
     );
     for r in records {
         let (vcf_id, vrs_sq) = r.nearest_variant.as_ref().map_or((".", "."), |v| {
@@ -738,9 +800,10 @@ pub fn format_fraser2_tsv(records: &[Fraser2SpliceRecord]) -> String {
         let (jac, cm, dj) = (r.jaccard, r.cohort_mean_jaccard, r.delta_jaccard);
         let (zs, pv, fdr) = (r.z_score, r.p_value, r.padj_fdr);
         let (ud, ua, na) = (r.u_donor, r.u_acceptor, r.n_split_ambiguous);
+        let pg = r.paralog_group.as_deref().unwrap_or(".");
         let _ = writeln!(
             out,
-            "{sid}\t{chr}\t{don}\t{acc}\t{st}\t{ns}\t{un}\t{td}\t{jac:.6}\t{cm:.6}\t{dj:.6}\t{zs:.4}\t{pv:.6e}\t{fdr:.6e}\t{vcf_id}\t{vrs_sq}\t{ud}\t{ua}\t{na}"
+            "{sid}\t{chr}\t{don}\t{acc}\t{st}\t{ns}\t{un}\t{td}\t{jac:.6}\t{cm:.6}\t{dj:.6}\t{zs:.4}\t{pv:.6e}\t{fdr:.6e}\t{vcf_id}\t{vrs_sq}\t{ud}\t{ua}\t{na}\t{pg}"
         );
     }
     out
@@ -816,11 +879,11 @@ mod tests {
         let tsv = format_fraser2_tsv(&recs);
         let mut lines = tsv.lines();
         let hdr = lines.next().unwrap_or_default();
-        assert!(
-            hdr.ends_with("\tvcf_variant\tvrs_sequence_id\tu_donor\tu_acceptor\tn_split_ambiguous")
-        );
+        assert!(hdr.ends_with(
+            "\tvcf_variant\tvrs_sequence_id\tu_donor\tu_acceptor\tn_split_ambiguous\tparalog_group"
+        ));
         let row = lines.next().unwrap_or_default();
         assert!(row.starts_with("PROBAND_1\tchr1\t100\t200\t+\t10\t11\t21\t"));
-        assert!(row.ends_with("\t.\t.\t4\t7\t3"));
+        assert!(row.ends_with("\t.\t.\t4\t7\t3\t."));
     }
 }

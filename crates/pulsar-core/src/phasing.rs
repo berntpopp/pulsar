@@ -100,6 +100,8 @@ pub struct PhasingConfig {
     /// never silently flips to `Hifi`).
     pub platform: Option<LongReadPlatform>,
     pub min_gq: u8,
+    /// Reads a homozygous call needs and, with `hifi`, a het that no linked variant supports (there
+    /// 6 at most).
     pub min_hom_depth: u32,
     pub min_indel_alt: u32,
     pub min_indel_gq: u8,
@@ -207,7 +209,7 @@ pub struct NativePhasingReport {
     pub cis_asj_count: usize,
     pub ase_driven_count: usize,
     pub refine_report: SpliceRefineReport,
-    /// Exons of the reads used (`MAPQ >= 15`); filled by `align_long_batch_with_phasing` only, as
+    /// Exons of the reads used (`MAPQ >= 15`); filled by the caller that needs them only, as
     /// they cost 12 bytes per exon of every read.
     #[serde(skip)]
     pub exonic_spans: Vec<(u8, u32, u32)>,
@@ -353,7 +355,8 @@ pub(crate) fn reconcile_phase_sets(
 }
 
 /// Exons `(chrom, start, end)` of the alignments used for phasing (`MAPQ >= 15`), in read order.
-pub(crate) fn exonic_spans(alignments: &[Option<LongReadAlignment>]) -> Vec<(u8, u32, u32)> {
+#[must_use]
+pub fn exonic_spans(alignments: &[Option<LongReadAlignment>]) -> Vec<(u8, u32, u32)> {
     alignments
         .iter()
         .flatten()

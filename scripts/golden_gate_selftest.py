@@ -105,7 +105,7 @@ def main() -> int:
         )
         binary.chmod(0o755)
 
-        for name in ("reads", "fusion", "cohort"):  # the stub does not read its inputs
+        for name in ("reads", "fusion", "inverted_copy", "cohort"):  # the stub does not read its inputs
             setattr(golden_data, name, lambda *_: None)
 
         def expect(label: str, want: str | None, fault: str = "", update: bool = False) -> None:

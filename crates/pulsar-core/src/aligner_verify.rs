@@ -1,6 +1,7 @@
+// loc-allow: candidate selection and verification with its oracle tests
 //! Zero-allocation dual-allele bitplane X-drop, virtual-window, and genomic candidate verification.
 
-use crate::aligner::{IndexedChrom, VariantSplicedIndex, is_acgt};
+use crate::aligner::{IndexedChrom, VariantSplicedIndex, VirtualTranscriptWindow, is_acgt};
 use crate::aligner_denovo::{
     discover_local_indel_diag, try_banded_single_indel_gapped, try_bridged_indel_softclip,
 };
@@ -10,6 +11,8 @@ pub(crate) use crate::aligner_mate::valid_bitmask;
 pub use crate::aligner_mate::{MAX_MATE_JUNCS, MAX_MATE_SPANS, MateAlignment};
 use crate::aligner_mate::{boundary_diff_word, overlaps_n_run};
 use crate::aligner_rescue::{CoreContext, build_core_or_spliced_candidate};
+use crate::aligner_site_pair::SITE_SLACK;
+use crate::aligner_virtual::same_window_bases;
 use crate::realign::RealignTier;
 use crate::seq::{PackedRead2Bit, SYNCMER_K};
 use crate::splicing::AlignedSpan;
@@ -29,6 +32,9 @@ pub(crate) struct GenomicCand {
     pub(crate) pair_sites: bool,
     /// `(min donor, max acceptor)` for de novo overhang partners (`mate_partner_bound`).
     pub(crate) partner_bound: (usize, usize),
+    /// The read already has an exact, unclipped placement: only another one matters, and no indel
+    /// and no de novo junction can be one (each costs at least an edit).
+    pub(crate) exact_only: bool,
 }
 
 impl GenomicCand {
@@ -48,6 +54,7 @@ impl GenomicCand {
             anchor2: d2.1,
             pair_sites: true,
             partner_bound: (0, usize::MAX),
+            exact_only: false,
         }
     }
 }
@@ -275,25 +282,47 @@ pub(crate) fn verify_genomic(
         far_scan,
         pair_sites: cand.pair_sites,
         partner_bound: cand.partner_bound,
+        exact_only: cand.exact_only,
     };
+    if cand.exact_only
+        && count_range_ones(
+            &err_words,
+            core.0 + SITE_SLACK,
+            core.1.saturating_sub(SITE_SLACK),
+        ) > 0
+    {
+        return None; // an overhang moves the core ends by at most `SITE_SLACK`
+    }
     let mut best = build_core_or_spliced_candidate(&ctx, core);
+    if cand.exact_only {
+        return best;
+    }
+    try_bridged_indels(&ctx, cand, core, &mut best);
+    try_full_genomic_gapped(&ctx, (total_errs, in_bounds), core, &mut best);
+    best
+}
+
+fn try_bridged_indels(
+    ctx: &CoreContext<'_>,
+    cand: GenomicCand,
+    core: (usize, usize),
+    best: &mut Option<MateAlignment>,
+) {
     if !best
         .as_ref()
         .is_some_and(|b| b.junc_cnt > 0 && b.soft_clipped == 0)
     {
         if cand.diag2 != cand.diag1 {
             let is_right = cand.anchor2 > cand.anchor1;
-            try_bridged_indel_softclip(&ctx, (cand.diag2, cand.anchor2, is_right), core, &mut best);
+            try_bridged_indel_softclip(ctx, (cand.diag2, cand.anchor2, is_right), core, best);
         }
         if best.as_ref().is_none_or(|b| b.indel_delta == 0)
-            && (core.0 >= 11 || m.saturating_sub(core.1) >= 10)
-            && let Some(alt) = discover_local_indel_diag(chr, read, diag, core)
+            && (core.0 >= 11 || usize::from(ctx.read.len).saturating_sub(core.1) >= 10)
+            && let Some(alt) = discover_local_indel_diag(ctx.chr, ctx.read, ctx.diag, core)
         {
-            try_bridged_indel_softclip(&ctx, alt, core, &mut best);
+            try_bridged_indel_softclip(ctx, alt, core, best);
         }
     }
-    try_full_genomic_gapped(&ctx, (total_errs, in_bounds), core, &mut best);
-    best
 }
 
 #[inline]
@@ -526,25 +555,38 @@ fn insert_diag_hit<Id: Copy + Eq>(
     slots[idx] = (id, diag, r_pos, diag, r_pos, r_pos, 1);
 }
 
+/// The four best windows by votes. Windows of other isoforms that put the read on the same bases
+/// are one candidate, or they would crowd out a second copy of the gene.
 pub(crate) fn top_virtual_diagonals(
     v_hits: &[(u32, i32, u16)],
+    windows: &[VirtualTranscriptWindow],
+    read_len: u8,
 ) -> ([(u32, i32, i32, u16); 4], usize) {
     let (mut slots, mut state) = ([DiagSlot::<u32>::default(); 32], (0usize, 0usize));
     for &(wid, diag, r_pos) in v_hits {
         insert_diag_hit(&mut slots, &mut state, wid, i64::from(diag), r_pos);
     }
     slots[..state.0].sort_unstable_by_key(|a| core::cmp::Reverse((a.6, a.5.saturating_sub(a.2))));
-    let take = state.0.min(4);
     let mut out = [(0u32, 0i32, 0i32, 0u16); 4];
-    for (dst, s) in out.iter_mut().zip(&slots[..take]) {
-        *dst = (
-            s.0,
+    let mut n = 0;
+    for (i, s) in slots[..state.0].iter().enumerate() {
+        if n == out.len() || (i >= out.len() && s.6 < slots[0].6) {
+            break;
+        }
+        let (d1, d2) = (
             i32::try_from(s.1).unwrap_or(0),
             i32::try_from(s.3).unwrap_or(0),
-            s.2,
         );
+        let known = |o: &(u32, i32, i32, u16)| {
+            // both diagonals: after a deletion only the second may cross the next junction
+            same_window_bases(windows, read_len, (o.0, i64::from(o.1)), (s.0, s.1))
+                && same_window_bases(windows, read_len, (o.0, i64::from(o.2)), (s.0, s.3))
+        };
+        if !out[..n].iter().any(known) {
+            (out[n], n) = ((s.0, d1, d2, s.2), n + 1);
+        }
     }
-    (out, take)
+    (out, n)
 }
 
 pub(crate) fn top_genomic_diagonals(

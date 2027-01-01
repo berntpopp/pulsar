@@ -195,11 +195,12 @@ fn oracle_counts(
         );
         let mut ind = MateIndels::default();
         let n1 = acc.collect_mate_bases(chroms, m1, (r1, q1), (&mut b1, &mut ind));
-        let n2 = m2.map_or(0, |m| {
-            acc.collect_mate_bases(chroms, &m, (r2, q2), (&mut b2, &mut ind))
+        let n2 = m2.as_ref().map_or(0, |m| {
+            acc.collect_mate_bases(chroms, m, (r2, q2), (&mut b2, &mut ind))
         });
-        let (cid1, cid2) = (m1.chrom_id, m2.map_or(0, |m| m.chrom_id));
-        let (s1, s2) = (&b1[..n1], &b2[..n2]);
+        let (cid1, cid2) = (m1.chrom_id, m2.as_ref().map_or(0, |m| m.chrom_id));
+        let s1 = without_end_bases(Some(m1), &b1[..n1]);
+        let s2 = without_end_bases(m2.as_ref(), &b2[..n2]);
         let find = |s: &[(u32, u8, u8)], pos: u32| {
             let i = s.binary_search_by_key(&pos, |e| e.0).ok()?;
             (cid1 == cid2).then_some((s[i].1, s[i].2))
@@ -316,6 +317,36 @@ fn vcf_is_byte_identical_to_hashing_every_base() {
             assert_eq!(got, want, "seed {seed} targeted={targeted}");
         }
     }
+}
+/// The outermost aligned bases of a mate count neither as REF nor as ALT, next to a clip or not,
+/// unless the other mate covers the position with an inner base.
+#[test]
+fn outermost_aligned_bases_are_no_evidence() {
+    let (chroms, _) = make_test_chroms();
+    let mate = |s: u32, clip: u16, odd: &[usize]| {
+        let (sp, tier) = (
+            AlignedSpan::new(s, s + 80, 80),
+            RealignTier::Tier0HammingVcf,
+        );
+        let m = MateAlignment::single_span((0, false, tier), (1, 1, 1, 0), (clip, clip + 80), sp);
+        let mut seq = vec![b'T'; usize::from(clip)];
+        seq.extend_from_slice(&chroms[0].ref_seq[s as usize..s as usize + 80]);
+        for &i in odd {
+            seq[usize::from(clip) + i] = b"CATG"[(s as usize + i) & 3];
+        }
+        (m, PackedRead2Bit::from_ascii(&seq, &[]))
+    };
+    let counts = |(m1, r1): &(MateAlignment, _), (m2, r2): &(MateAlignment, _)| {
+        let mut acc = ShortReadVcfAccumulator::new();
+        acc.observe_pair(&chroms, (Some(m1), Some(m2)), (r1, r2), (&[], &[]));
+        let alts: Vec<u32> = acc.site_counts.chrom_iter(0).map(|s| s.0).collect();
+        (alts, acc.ref_deltas.chrom_iter(0).collect::<Vec<_>>())
+    };
+    let (ends, far) = (mate(200, 0, &[0, 1, 79]), mate(300, 2, &[0, 78, 79]));
+    let (alts, refs) = counts(&ends, &far);
+    assert_eq!(alts, [201, 378]);
+    assert_eq!(refs, [(202, 1), (279, -1), (301, 1), (378, -1)]);
+    assert_eq!(counts(&ends, &mate(190, 0, &[10])).0, [200]);
 }
 #[test]
 fn denovo_memory_tracks_alt_sites_not_covered_bases() {

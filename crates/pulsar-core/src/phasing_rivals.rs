@@ -250,14 +250,14 @@ impl Rivals {
     /// it than to every sequence in `known`.
     fn reads_of(&self, seq: &[u8], known: &[&[u8]]) -> (Repeated, Vec<u32>) {
         let (mut out, mut rids) = (Repeated::default(), Vec::new());
-        for (w, as_alt, rid) in &self.windows {
+        // `windows` is sorted: reads that show the same sequence are neighbours and cost the same.
+        for same in self.windows.chunk_by(|a, b| a.0 == b.0) {
+            let w = &same[0].0;
             let cost = edit_cost(w, seq, EDIT);
             if known.iter().all(|k| cost < edit_cost(w, k, EDIT)) {
-                out.reads += 1;
-                out.as_alt += u32::from(*as_alt);
-                if *rid != u32::MAX {
-                    rids.push(*rid);
-                }
+                out.reads += count(same.len());
+                out.as_alt += count(same.iter().filter(|r| r.1).count());
+                rids.extend(same.iter().map(|r| r.2).filter(|&r| r != u32::MAX));
             }
         }
         (out, rids)

@@ -2,7 +2,7 @@
 
 [← Documentation index](README.md)
 
-This guide describes pulsar v0.28.0. For installation and first examples, see the [README](../README.md).
+This guide describes pulsar v0.30.0. For installation and first examples, see the [README](../README.md).
 
 - [`pulsar index`](#pulsar-index)
 - [`pulsar align`](#pulsar-align)
@@ -10,11 +10,10 @@ This guide describes pulsar v0.28.0. For installation and first examples, see th
 - [`pulsar outrider`](#pulsar-outrider)
 - [Configuration](#configuration)
 - [Files and safety checks](#files-and-safety-checks)
+- [Using the output with other tools](#using-the-output-with-other-tools)
 - [Other commands and exit codes](#other-commands-and-exit-codes)
 
-`pulsar <command> --help` prints a short usage line. In v0.28.0 it does not list `--out-sj`, `--include-zero-genes`,
-`--tmp-dir`, `--gene-panel`, `--samplesheet`, `--allow-mixed-protocol`, or `--panel` for `outrider`. All of them work as
-described here.
+`pulsar <command> --help` prints a short usage line with all options.
 
 ## `pulsar index`
 
@@ -81,11 +80,15 @@ All of these are optional and are written in the same run. Without any output op
 | Option | Reads | Content |
 | --- | --- | --- |
 | `-o <file>` | Short, long | Alignments; the extension sets the format: `.bam` or `.sam`, and for short reads `.pcrm` or `.cram` |
+| `--out-sam`, `--out-bam`, `--out-cram` | Short, long | Alignments in this format, whatever the extension; can be combined. `--out-cram` is for short reads only |
 | `--write-bai` | Short, long | Index next to the BAM file (`<out>.bam.bai`). Without this option, the index of a replaced BAM file is removed, because it no longer fits |
 | `--out-counts <tsv>` | Short, long | [Gene counts](#gene-counts), TPM, and CPM |
 | `--out-exon-counts <tsv>` | Short | Exon coverage |
 | `--out-fraser <tsv>` | Short, long | [Splice table](#splice-tables) for `pulsar splice-screen` |
 | `--out-sj <tab>` | Short | Junctions in the format of STAR's `SJ.out.tab` |
+| `--out-star-counts <tab>` | Short | [Gene counts in the format of STAR's `ReadsPerGene.out.tab`](#files-in-stars-formats) |
+| `--out-star-log <file>` | Short | [Summary in the format of STAR's `Log.final.out`](#files-in-stars-formats) |
+| `--mapq-unique <n>` | Short | `MAPQ` of uniquely mapped reads in SAM and BAM, 4 to 255. Use `255` only for [tools that expect STAR's value](#files-in-stars-formats). Default: up to 60, by edit distance |
 | `--out-ir <tsv>` | Short | Intron retention |
 | `--out-dog <tsv>` | Short | Readthrough downstream of genes |
 | `--out-vcf <vcf>` | Short, long | SNVs and indels of 1 to 15 bp; with `--long`, the same as `--out-phased-vcf` |
@@ -95,7 +98,7 @@ All of these are optional and are written in the same run. Without any output op
 | `--out-bedgraph <bg>` | Short | Coverage of both strands combined |
 | `--out-qc <json>` | Short, long | Alignment statistics; for long reads, steps that did not run are `null` |
 
-- **GTF:** `--out-counts`, `--out-exon-counts`, `--out-ir`, and `--out-dog` need `--gtf`. For long-read counts, an
+- **GTF:** `--out-counts`, `--out-star-counts`, `--out-exon-counts`, `--out-ir`, and `--out-dog` need `--gtf`. For long-read counts, an
   index built with a GTF is enough.
 - **Long-read preset:** `--out-counts` and `--out-fraser` need an explicit long-read `--preset`. Their tables have an extra
   last column, `protocol`.
@@ -163,9 +166,31 @@ For long reads, TPM equals CPM, because one read is one molecule.
 **`--out-fraser`** lists split and unsplit reads per junction and the Intron-Jaccard index. `n_split_ambiguous` is the part
 of `n_split` from reads that fit two places equally well. If the two are close, the counts mix a gene with a near-identical
 copy, such as *SMN1* and *SMN2*, and a loss looks smaller than it is. Only the copy that receives these reads is marked.
+`paralog_group` is the same for the junctions of such copies; `splice-screen` uses it to pool them for the whole cohort.
 
 **`--out-sj`** has the nine columns of STAR's `SJ.out.tab` and can be used with `STAR --sjdbFileChrStartEnd` and IGV.
 Counts are per fragment, not per read. Junctions need an overhang of 5 bp, and non-canonical junctions need 3 fragments.
+
+### Files in STAR's formats
+
+```bash
+pulsar align ... -o s1.bam --mapq-unique 255 \
+  --out-star-counts s1.ReadsPerGene.out.tab --out-star-log s1.Log.final.out --out-sj s1.SJ.out.tab
+```
+
+- **File names:** MultiQC finds the files only if the names end in `ReadsPerGene.out.tab` and `Log.final.out`.
+- **`--out-star-counts`** lists every gene of the GTF, in the order of the GTF. The columns are: gene, unstranded, read 1 on
+  the gene's strand (`--library-strand forward`), and read 2 on the gene's strand (`reverse`). One run fills all three. A
+  fragment counts if it has one locus and overlaps exons of exactly one gene; the four `N_` rows hold all others. The
+  options under [Gene counts](#gene-counts) do not change this table.
+- **`--out-star-log`** has no time stamps and no section for chimeric reads. All unmapped reads are listed as `other`. Its
+  first line names pulsar. **Do not compare its mapping rates with those of STAR**, also not in a MultiQC report: pulsar
+  counts pairs as mapped that STAR rejects.
+- **`--mapq-unique`** replaces the `MAPQ` of every record with `NH:i:1`, so the lower values of reads with many mismatches
+  are lost. In the SAM specification, 255 means "not available", and tools may skip such reads. It changes only SAM and BAM
+  files: variant calling, counts and all other outputs of the run stay the same.
+
+[Compatibility](compatibility.md) lists what was tested, and how the numbers differ from those of STAR.
 
 ### Fusions
 
@@ -209,7 +234,7 @@ Samples without reads or with other contig names (`1` instead of `chr1`) are rep
 | `--min-delta-jaccard <f>` | Minimum change in usage (default: 0.1) |
 | `--min-coverage <n>` | Minimum denominator (default: 10) |
 | `--min-samples <n>` | Minimum cohort size (default: 25) |
-| `--paralog-ambig-frac <f>` | Share of ambiguous reads used to detect pooled gene copies (default: 0.5) |
+| `--paralog-ambig-frac <f>` | Share of ambiguous reads in the cohort from which gene copies are pooled (default: 0.5) |
 | `--null <bb-ae\|loo-bb>` | Statistical model (default: `bb-ae`) |
 | `--latent-q <n>` | Number of latent factors (default: chosen automatically); `bb-ae` only |
 | `--fdr-method <by\|bh>` | Benjamini–Yekutieli (default) or Benjamini–Hochberg; `bb-ae` only |
@@ -301,11 +326,21 @@ The top-level keys are `preset`, `call_preset`, `seed`, and `threads`. Unknown k
 ## Files and safety checks
 
 - **Extra files:** `index` and `align` write the settings and provenance to `<out>.config.toml` and `<out>.prov.json`.
-- **Complete or absent:** Output is written to `<out>.partial` and renamed when it is finished. A failed run leaves an
-  existing file unchanged. A second run with the same output stops with an error.
+- **Complete or absent:** Output is written to `<out>.partial` and renamed when it is finished. A failed run never leaves a
+  half-written file. A second run with the same output stops with an error.
+- **Complete sets:** One run publishes its files one after the other, and `<out>.prov.json` last. If a run stops in
+  between, for example on a full disk, old and new files lie side by side. `<out>.prov.json` is then empty, or missing if
+  there was none before. Use a set of files only if `test -s <out>.prov.json` succeeds, or rerun it. A run that stops before
+  it replaces a file, for example on a damaged FASTQ file, usually leaves the old `<out>.prov.json` as it was. If
+  the disk is full while the first file is written, `<out>.prov.json` can be empty although all old files are intact.
+  `<out>` is the file given with `-o`, or else the first output file. Rerun with the same outputs: files that only an
+  earlier run wrote are not touched.
 - **Temporary files:** Sorting keeps at most 1 million read pairs in memory and puts the rest on disk, about 0.8 GB per
   million 2×150 bp pairs. By default this is next to the output. Use `--tmp-dir <dir>` to choose another existing, writable
-  directory. pulsar never uses `$TMPDIR` by itself.
+  directory. pulsar never uses `$TMPDIR` by itself. Long-read runs with SAM, BAM or fusion output, and `ont-drna` runs
+  with phasing, also put the packed reads there, 0.5 byte per base (3.1-3.3 GB for the full HG002 sets). This lowers the
+  peak memory. A `--tmp-dir` in RAM (`/dev/shm`, or `/tmp` on some systems) cancels the saving. With `/dev/stdout` as the
+  output, the default is the system temporary directory, which can be in RAM too.
 - **Permissions:** A replaced file keeps its permissions and group, but not its access control lists. The output directory
   must be writable.
 - **Containers:** If the output is a single bind-mounted file, pulsar copies the finished `.partial` file into it. This
@@ -317,9 +352,40 @@ The top-level keys are `preset`, `call_preset`, `seed`, and `threads`. Unknown k
 pulsar refuses:
 
 - an output path that is also an input or another output, also through links
+- a read file given twice, for example as R1 and R2, also through links; a copy of the file is not noticed
 - a FASTA with empty or repeated contigs, a GTF without exons, or a damaged `.gz` file
 - compressed SAM output (`-o x.sam.gz`)
 - paths that are not valid UTF-8
+
+## Using the output with other tools
+
+**Do not search for fusions in a pulsar BAM with Arriba or STAR-Fusion.** They need the chimeric records or the
+`Chimeric.out.junction` file of STAR, which pulsar does not write. Arriba gives no error: it finishes with exit code 0 and
+reports 0 fusions. It also missed the BCR::ABL1 fusion in its own test reads, which `--out-fusions` finds. Use
+[`--out-fusions`](#fusions), or align with STAR for these tools.
+
+The table shows what was run with the files of v0.29.0 (MultiQC and the `MAPQ` filter: v0.30.0): one unstranded human sample (HG002, 1 million pairs, GRCh38, GENCODE
+46; 100,000 Kinnex reads for IsoQuant). "Works" means that the tool reads the file and gives a result. Counts and alignments
+still [differ from those of STAR](intended-divergences.md#differences-from-other-tools).
+
+| Tool | pulsar file | Result |
+| --- | --- | --- |
+| featureCounts, HTSeq | BAM | Works |
+| FRASER 2.6.1 | BAM | Works |
+| OUTRIDER | `--out-counts` | Works |
+| regtools, LeafCutter, RSeQC, Picard | BAM | Works |
+| rMATS | BAM | Works, but leaves out 156,430 reads as `NOT_PAIRED` (none with STAR) |
+| GATK `SplitNCigarReads`, `HaplotypeCaller` | BAM | Works; tested on chr22 |
+| IsoQuant | Long-read BAM | Works; tested on chr22 |
+| STAR, as `--sjdbFileChrStartEnd` | `--out-sj` | Works |
+| Arriba 2.5.1 | BAM | **Reports 0 fusions without an error** |
+| STAR-Fusion | None | Not run; its input `Chimeric.out.junction` is not written |
+| Filters for `MAPQ` 255, such as `samtools view -q 255` | BAM | Work with [`--mapq-unique 255`](#files-in-stars-formats). **Without it, they keep no reads**: unique reads have a `MAPQ` of up to 60 |
+| MultiQC | `--out-star-log`, `--out-star-counts` | [Works](#files-in-stars-formats). It finds none of pulsar's other files |
+| Salmon with alignments | BAM | Stops with an error: it needs alignments to transcripts |
+| Outrigger | BAM | Crashes on unmapped reads; `--out-sj` works with old versions of Python and pandas |
+
+Not tested: DROP, nf-core pipelines, kallisto, and ONT reads.
 
 ## Other commands and exit codes
 

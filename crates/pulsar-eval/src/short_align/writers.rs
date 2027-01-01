@@ -7,7 +7,7 @@ use pulsar_core::aligner::{MateAlignment, VariantSplicedIndex};
 use pulsar_io::bai::check_contigs;
 use pulsar_io::bam_sort::{DEFAULT_SPILL_PAIRS, SortingBamWriter};
 use pulsar_io::cram_sort::SortingPcrmWriter;
-use pulsar_io::ga4gh::{append_paired_sam_records_with_rg, extract_rg_id};
+use pulsar_io::ga4gh::{RecordStyle, append_paired_sam_records_with_style};
 use pulsar_io::partial_file::OutputFile;
 use rayon::prelude::*;
 
@@ -25,7 +25,7 @@ fn write_chunk_to_sam<W: Write>(
     sam_bufs: &mut Vec<String>,
     chunk: &[FastqPair],
     mates: &[(Option<MateAlignment>, Option<MateAlignment>)],
-    (chr_names, rg_id): (&[&str], Option<&str>),
+    (chr_names, style): (&[&str], &RecordStyle),
 ) -> Result<(), EvalError> {
     let Some((sam_p, w)) = sam_writer else {
         return Ok(());
@@ -41,12 +41,12 @@ fn write_chunk_to_sam<W: Write>(
         .for_each(|(buf, (c, m))| {
             buf.clear();
             for (p, (m1, m2)) in c.iter().zip(m) {
-                append_paired_sam_records_with_rg(
+                append_paired_sam_records_with_style(
                     buf,
                     p,
                     (m1.as_ref(), m2.as_ref()),
                     chr_names,
-                    rg_id,
+                    style,
                 );
             }
         });
@@ -89,7 +89,10 @@ fn open_sorted_outputs(
                 DEFAULT_SPILL_PAIRS,
                 scratch_dir,
             )
-            .map(|w| w.with_bai(spec.write_bai))
+            .map(|w| {
+                w.with_bai(spec.write_bai)
+                    .with_mapq_unique(spec.mapq_unique)
+            })
         })
         .transpose()?;
     Ok((cram, bam))
@@ -117,7 +120,7 @@ pub(super) struct ChunkWriters<'a> {
     sam: Option<(&'a Path, OutputFile)>,
     sam_bufs: Vec<String>,
     chr_names: Vec<String>,
-    rg_id: Option<String>,
+    style: RecordStyle,
     pub(super) sorted: SortedWriters,
 }
 
@@ -134,7 +137,7 @@ impl<'a> ChunkWriters<'a> {
             sam,
             sam_bufs: Vec::new(),
             chr_names: index.chroms.iter().map(|c| c.name.clone()).collect(),
-            rg_id: rg.and_then(extract_rg_id),
+            style: RecordStyle::new(rg, spec.mapq_unique),
             sorted: open_sorted_outputs(spec, index, spec.tmp_dir.as_deref())?,
         })
     }
@@ -148,7 +151,7 @@ impl<'a> ChunkWriters<'a> {
     ) -> Result<(), EvalError> {
         let names: Vec<&str> = self.chr_names.iter().map(String::as_str).collect();
         let sam_target = self.sam.as_mut().map(|(p, w)| (*p, w));
-        let names = (&names[..], self.rg_id.as_deref());
+        let names = (&names[..], &self.style);
         write_chunk_to_sam(sam_target, &mut self.sam_bufs, chunk, mates, names)?;
         push_sorted_outputs(spec, index, (chunk, mates), &mut self.sorted)
     }

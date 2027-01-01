@@ -12,17 +12,20 @@ use pulsar_core::qc::{FragmentReads, QcAccumulator};
 use pulsar_core::quant::{GeneQuantIndex, GeneQuantRecord};
 use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::short_vcf::{ShortReadVcfAccumulator, ShortVcfConfig};
+use pulsar_core::star_files::StarTally;
 use pulsar_io::error::IoError;
+use pulsar_io::partial_file::empty_existing;
 use rayon::prelude::*;
 
 use super::CustomGenomeBenchSpec;
-use super::outputs::{finish_vcf, write_sj_out};
+use super::outputs::{finish_vcf, write_sj_out, write_star_files};
 use super::writers::{ChunkWriters, OutputDigests};
 use crate::packed_limit::{RefusedOutputs, has_long_read};
 use crate::real_data::EvalError;
 use crate::sr_fusion::SrFusionEvidence;
 use crate::{
     FastqPair, for_each_paired_fastq_chunk_with_ids, for_each_single_fastq_chunk_with_ids,
+    io_file_err,
 };
 
 type StreamAccumulators = (
@@ -236,6 +239,7 @@ struct ChunkSink<'a> {
     /// An empty accumulator with the VCF's config, for observing shards.
     vcf_empty: Option<ShortReadVcfAccumulator>,
     fusions: Option<SrFusionEvidence>,
+    star: Option<StarTally>,
     writers: ChunkWriters<'a>,
     /// Packed-read outputs that cannot accept reads `> 192 bp`; encountering one aborts atomically.
     limited: Option<RefusedOutputs>,
@@ -269,6 +273,13 @@ impl ChunkSink<'_> {
         if let Some(f) = self.fusions.as_mut() {
             f.record_chunk(index, chunk, mates, cfg);
         }
+        if let (Some(star), Some(quant)) = (self.star.as_mut(), self.stream.gene_index()) {
+            star.record((index, quant, cfg), mates, |i| {
+                let p = &chunk[i];
+                let packed = (usize::from(p.r1.len), usize::from(p.r2.len));
+                (p.long_seqs.as_deref()).map_or(packed, |(s1, s2)| (s1.len(), s2.len()))
+            });
+        }
         self.writers.write(self.spec, index, chunk, mates)?;
         Ok(shards)
     }
@@ -299,6 +310,8 @@ impl<'a> ChunkSink<'a> {
                 .as_ref()
                 .map(|v| ShortReadVcfAccumulator::with_config(v.config())),
             fusions: spec.fusions.then(|| SrFusionEvidence::new(index)),
+            star: (spec.out_star_counts.is_some() || spec.out_star_log.is_some())
+                .then(StarTally::default),
             writers,
             limited: RefusedOutputs::of(spec, ase_calls),
         };
@@ -352,7 +365,13 @@ pub(super) fn stream_align_and_write_outputs(
     vcf_pending = sink.record(index, &mut prev.0, &prev.1)?;
     merge_vcf_shards(&mut vcf, &mut vcf_pending);
     check_two_pass_counts(spec, pass1_frags, n_frags)?;
+    if let Some(p) = &spec.old_provenance {
+        empty_existing(p).map_err(|e| io_file_err(p, e))?;
+    }
     let digests = sink.writers.finish(spec)?;
+    if let (Some(star), Some(quant)) = (&sink.star, sink.stream.gene_index()) {
+        write_star_files(spec, star, quant)?;
+    }
     let genotyped = match vcf {
         Some(v) => finish_vcf(spec, index, &v, ase_calls)?,
         None => Vec::new(),

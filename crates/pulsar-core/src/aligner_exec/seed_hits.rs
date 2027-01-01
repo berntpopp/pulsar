@@ -19,6 +19,7 @@ pub(super) fn collect_seed_hits(
     scratch.v_hits.clear();
     scratch.opp_hits.clear();
     scratch.repeat_capped = false;
+    (scratch.fwd_seeds, scratch.opp_seeds) = (0, 0);
     if scratch.syncmers.is_empty() {
         return;
     }
@@ -47,6 +48,8 @@ pub(super) fn collect_seed_hits(
         }
         #[expect(clippy::cast_possible_truncation, reason = "syncmers.len() < 192")]
         let idx_u16 = sm_idx as u16;
+        let n_opp = scratch.opp_hits.len();
+        let n_all = scratch.raw_hits.len();
         for rec in &scratch.raw_hits {
             let fc = rec.flat_coord();
             if rec.is_revcomp() != sm.is_revcomp {
@@ -55,6 +58,9 @@ pub(super) fn collect_seed_hits(
             }
             push_seed_hit(index, fc, sm.pos, &mut scratch.v_hits, &mut scratch.g_hits);
         }
+        let opp = scratch.opp_hits.len() - n_opp;
+        scratch.opp_seeds += u16::from(opp > 0);
+        scratch.fwd_seeds += u16::from(opp < n_all);
     }
 }
 
@@ -102,6 +108,7 @@ mod tests {
     use super::*;
     use crate::aligner::*;
     use crate::aligner_verify::{top_genomic_diagonals, top_virtual_diagonals};
+    use crate::realign::SplicedLocusTemplate;
     use crate::seq::mix64;
     use crate::splicing::SpliceStrand;
 
@@ -138,6 +145,28 @@ mod tests {
         assert_eq!((n_g, g_top[0].0.diag1, g_top[0].1), (6, 50_000, 2));
         let mut v: Vec<_> = (0..40i32).map(|i| (0, i * 30, 0)).collect();
         v.extend([(7, 120, 10), (7, 120, 50)]);
-        assert_eq!(top_virtual_diagonals(&v).0[0], (7, 120, 120, 10));
+        assert_eq!(top_virtual_diagonals(&v, &[], 100).0[0], (7, 120, 120, 10));
+    }
+
+    /// Two isoforms agree up to base 100. A read with a deletion lies on a second diagonal behind
+    /// it, and only there crosses the junction that differs: both isoforms must be tried.
+    #[test]
+    fn isoforms_that_differ_after_a_deletion_are_two_candidates() {
+        let seg = |tpl_offset, genomic_start| TemplateExonSeg {
+            tpl_offset,
+            genomic_start,
+            len: 100,
+        };
+        let windows = [2_000, 3_000].map(|exon2| VirtualTranscriptWindow {
+            chrom_id: 0,
+            strand: SpliceStrand::Forward,
+            template: SplicedLocusTemplate::from_ref_alt_ascii(&[b'A'; 200], &[b'A'; 200]),
+            segments: vec![seg(0, 1_000), seg(100, exon2)],
+        });
+        let n_cands = |diag2| {
+            let hits = [(0, 0, 0), (0, diag2, 70), (1, 0, 0), (1, diag2, 70)];
+            top_virtual_diagonals(&hits, &windows, 100).1
+        };
+        assert_eq!((n_cands(0), n_cands(10)), (1, 2));
     }
 }

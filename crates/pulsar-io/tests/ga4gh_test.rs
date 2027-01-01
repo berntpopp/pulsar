@@ -8,9 +8,9 @@ use pulsar_core::seq::PackedRead2Bit;
 use pulsar_core::splicing::{AlignedSpan, CandidateJunction, Fraser2CohortOutlier, SpliceStrand};
 use pulsar_io::fasta::{FastaContig, read_fasta};
 use pulsar_io::ga4gh::{
-    VrsSequenceLocation, append_paired_sam_records, append_paired_sam_records_with_rg,
-    build_fraser2_records, format_fraser2_tsv, format_sam_header, ga4gh_sha512t24u, ga4gh_sq_curie,
-    normalize_vcf_allele,
+    RecordStyle, VrsSequenceLocation, append_paired_sam_records,
+    append_paired_sam_records_with_style, build_fraser2_records, format_fraser2_tsv,
+    format_sam_header, ga4gh_sha512t24u, ga4gh_sq_curie, normalize_vcf_allele,
 };
 
 #[test]
@@ -190,12 +190,12 @@ fn test_append_paired_sam_records_spliced_haplotype_and_unmapped_cases() {
     m2.junctions[0] = CandidateJunction::new(320, 400, 20, 20, SpliceStrand::Reverse);
 
     let mut out = String::new();
-    append_paired_sam_records_with_rg(
+    append_paired_sam_records_with_style(
         &mut out,
         &pair,
         (Some(&m1), Some(&m2)),
         &["chr22"],
-        Some("rg1"),
+        &RecordStyle::new(Some("ID:rg1"), None),
     );
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines.len(), 2);

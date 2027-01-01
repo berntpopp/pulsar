@@ -57,6 +57,7 @@ fn unanimous_hom_alt_is_rejected_by_context_only_when_edit_like() {
     let hifi = PhasingConfig {
         platform: Some(LongReadPlatform::Hifi),
         allow_homopolymer_indels: true,
+        min_hom_depth: 5,
         ..ont
     };
     let (m_ont, m_hifi) = (HomModel::snv(&ont), HomModel::snv(&hifi));
@@ -382,4 +383,48 @@ fn non_edit_two_snp_phase_set_and_ase_skewed_het_survive_editing_filter() {
     assert_eq!(vars[5].class, VariantClass::RnaEditAtoI);
     assert_eq!(vars[6].class, VariantClass::RnaEditAtoI);
     assert_eq!(ps.len(), 2);
+}
+
+/// `--call-preset sensitive` accepts links with `r^2 >= 0.50`. One conflicting read of nine (`r^2`
+/// 0.64) still phases two variants, but must not turn an A>G editing site into a variant.
+#[test]
+fn a_weak_link_of_the_sensitive_preset_does_not_clear_an_editing_site() {
+    let index = VariantSplicedIndex::build(&[], &[], &[]);
+    let mk = |pos_0b, (ref_base, alt_base), (ref_count, alt_count), gq| DiscoveredRnaVariant {
+        chrom_id: 0,
+        pos_0b,
+        ref_base,
+        alt_base,
+        ref_count,
+        alt_count,
+        depth: 9,
+        af: f64::from(alt_count) / 9.0,
+        gq,
+        strand: SpliceStrand::Unknown,
+        class: VariantClass::GermlineHet,
+        phase_set_1b: None,
+        alt_on_hap1: false,
+        linkage_r2: 0.0,
+    };
+    let read_obs: Vec<_> = (0..9).map(|i| vec![(0, i < 4), (1, i < 5)]).collect();
+    let cfg = PhasingConfig {
+        platform: Some(LongReadPlatform::Hifi),
+        min_edge_r2: 0.50,
+        ..PhasingConfig::default()
+    };
+    for (bases, class, phased) in [
+        ((b'A', b'C'), VariantClass::GermlineHet, true),
+        ((b'A', b'G'), VariantClass::RnaEditAtoI, false),
+        ((b'T', b'C'), VariantClass::RnaEditAtoI, false),
+    ] {
+        let mut vars = vec![
+            mk(100, (b'C', b'G'), (5, 4), 46),
+            mk(200, bases, (4, 5), 46),
+        ];
+        solve_phase_sets_and_tag_reads(&index, &[const { None }; 9], &mut vars, &read_obs, &cfg);
+        assert_eq!(
+            (vars[1].class, vars[1].phase_set_1b.is_some()),
+            (class, phased)
+        );
+    }
 }

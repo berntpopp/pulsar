@@ -181,7 +181,7 @@ fn f2_snap_preserves_supported_novel_and_nagnag_junctions() {
         vec![jn(1_602, 9_000)],
     )));
 
-    let n = snap_noisy_long_junctions(&index, &mut alns);
+    let n = snap_noisy_long_junctions(&index, &vec![Vec::<u8>::new(); alns.len()][..], &mut alns);
     assert_eq!(
         n, 1,
         "only the 1-read non-canonical jitter junction should be snapped"

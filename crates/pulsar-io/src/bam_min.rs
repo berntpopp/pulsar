@@ -17,6 +17,8 @@ pub use crate::bam_write::{
     write_paired_bam_file_with_rg_and_cl,
 };
 use crate::error::IoError;
+#[cfg(test)]
+use crate::ga4gh::RecordStyle;
 use crate::retry_io::RetryIo;
 
 /// Summary of primary alignments and deduplicated paired-end fragments parsed from a BAM.
@@ -409,7 +411,7 @@ mod tests {
             long_seqs: Some(Box::new((seq, b"ACGT".to_vec()))),
         };
         let mut bam = Vec::new();
-        write_bam_records_chunk(&mut bam, &[pair], &[(None, None)], None)?;
+        write_bam_records_chunk(&mut bam, &[pair], &[(None, None)], &RecordStyle::default())?;
         let mut rdr = MultiGzDecoder::new(bam.as_slice());
         let mut buf = Vec::new();
         let mut l_seqs = Vec::new();

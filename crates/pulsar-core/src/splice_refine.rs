@@ -148,7 +148,7 @@ pub fn refine_long_alignments_store<R: ReadSeqs + ?Sized>(
         .iter()
         .map(|a| a.as_ref().is_some_and(|x| !x.cigar.is_empty()))
         .collect();
-    let snapped_junctions = snap_noisy_long_junctions(index, alignments);
+    let snapped_junctions = snap_noisy_long_junctions(index, reads, alignments);
     let recovered_microexons = resolve_gap_microexons_store(index, reads, alignments);
     let rescued_softclip_overhangs = rescue_deferred_softclips_long_store(index, reads, alignments);
     // Modified stages mark dirty alignments with `aln.nm = u32::MAX` and `aln.cigar.clear()`.
@@ -177,16 +177,20 @@ pub fn refine_long_alignments_store<R: ReadSeqs + ?Sized>(
 }
 
 /// Stage 1 (`ESPRESSO_C`-style): Snap low-support (`1`-read) noisy junctions within `±10 bp` of a
-/// high-confidence GTF or multi-read canonical consensus junction.
-pub fn snap_noisy_long_junctions(
+/// high-confidence GTF or multi-read canonical consensus junction, unless the read matches its own exactly.
+pub fn snap_noisy_long_junctions<R: ReadSeqs + ?Sized>(
     index: &VariantSplicedIndex,
+    reads: &R,
     alignments: &mut [Option<LongReadAlignment>],
 ) -> usize {
     let (junc_counts, consensus) = build_consensus_junctions(index, alignments);
     alignments
         .par_iter_mut()
-        .flatten()
-        .map(|aln| {
+        .enumerate()
+        .map_init(Vec::new, |seq_buf, (r_idx, aln)| {
+            let Some(aln) = aln else {
+                return 0;
+            };
             let cid = aln.chrom_id;
             let Some(chr) = index.chroms.get(usize::from(cid)) else {
                 return 0;
@@ -209,6 +213,10 @@ pub fn snap_noisy_long_junctions(
                     && aln.spans[j_idx + 1].start == a_pos
                     && c_don >= aln.spans[j_idx].start + 8
                     && c_acc + 8 <= aln.spans[j_idx + 1].end
+                    && (score_splice_motif_pwm(&chr.ref_seq, d_pos, a_pos, c_st) < GT_AG_SCORE
+                        || !reads.with_oriented_seq(r_idx, aln.is_rc, seq_buf, |seq| {
+                            is_exact_crossing(&chr.ref_seq, seq, &aln.cigar, (j_idx, d_pos, a_pos))
+                        }))
                 {
                     let (s0_start, s1_end) = (aln.spans[j_idx].start, aln.spans[j_idx + 1].end);
                     resize_span(&mut aln.spans[j_idx], s0_start, c_don);
@@ -224,6 +232,37 @@ pub fn snap_noisy_long_junctions(
             snapped
         })
         .sum()
+}
+
+/// Exact read bases per side that keep a junction: the snap radius, so a snap would cost an indel.
+const EXACT_FLANK: usize = 10;
+
+/// Lowest [`score_splice_motif_pwm`] of `GT-AG`; of other motifs Illumina reads confirm 1 in 393.
+const GT_AG_SCORE: f32 = 8.0;
+
+/// Whether the read crosses its `k`-th junction with [`EXACT_FLANK`] exact bases on both sides.
+fn is_exact_crossing(
+    ref_seq: &[u8],
+    seq: &[u8],
+    cigar: &[u32],
+    (k, don, acc): (usize, u32, u32),
+) -> bool {
+    let q: usize = cigar
+        .split(|w| w & 0xF == 3)
+        .take(k + 1)
+        .flatten()
+        .filter(|&&w| matches!(w & 0xF, 0 | 1 | 4))
+        .map(|w| (w >> 4) as usize)
+        .sum();
+    let exact = |q: usize, g: usize| {
+        let (x, y) = (seq.get(q..q + EXACT_FLANK), ref_seq.get(g..g + EXACT_FLANK));
+        x.zip(y).is_some_and(|(x, y)| x.eq_ignore_ascii_case(y))
+    };
+    let (don, acc) = (don as usize, acc as usize);
+    q >= EXACT_FLANK
+        && don >= EXACT_FLANK
+        && exact(q - EXACT_FLANK, don - EXACT_FLANK)
+        && exact(q, acc)
 }
 
 fn is_annotated_junc(chr: &IndexedChrom, d: u32, a: u32) -> bool {
@@ -577,13 +616,8 @@ mod id08_tests {
         (idx, r)
     }
 
-    /// ID-08: `cnt >= 2` canonical NAGNAG stays unsnapped (no `+100`-inflated consensus wipeout),
-    /// while a `cnt == 1` unannotated canonical shift snaps onto the annotated intron; deferred
-    /// soft-clip rescue requires `cnt >= 2 || annotated`.
-    #[test]
-    fn id08_cnt2_or_annotated_snapping_and_softclip_rescue() {
-        let (idx, r) = make_chr_idx(vec![(1_000, 1_200), (4_000, 4_200)]);
-        let mk = |d: u32, a: u32| LongReadAlignment {
+    fn mk(d: u32, a: u32) -> LongReadAlignment {
+        LongReadAlignment {
             start: 1_000,
             end: 4_200,
             q_end: 400,
@@ -599,13 +633,22 @@ mod id08_tests {
                 SpliceStrand::Forward,
             )],
             ..Default::default()
-        };
+        }
+    }
+
+    /// ID-08: `cnt >= 2` canonical NAGNAG stays unsnapped (no `+100`-inflated consensus wipeout),
+    /// while a `cnt == 1` unannotated canonical shift snaps onto the annotated intron; deferred
+    /// soft-clip rescue requires `cnt >= 2 || annotated`.
+    #[test]
+    fn id08_cnt2_or_annotated_snapping_and_softclip_rescue() {
+        let (idx, r) = make_chr_idx(vec![(1_000, 1_200), (4_000, 4_200)]);
         let mut alns = vec![
             Some(mk(1_200, 4_003)),
             Some(mk(1_200, 4_003)),
             Some(mk(1_204, 4_000)),
         ];
-        assert_eq!(snap_noisy_long_junctions(&idx, &mut alns), 1);
+        let no_seqs = vec![Vec::<u8>::new(); 3];
+        assert_eq!(snap_noisy_long_junctions(&idx, &no_seqs[..], &mut alns), 1);
         let juncs: Vec<_> = alns
             .iter()
             .flatten()
@@ -636,5 +679,21 @@ mod id08_tests {
         assert_eq!(run_clip(&[mk(1_204, 4_000)], 1_204), 0); // cnt=1 unannotated -> skip
         assert_eq!(run_clip(&[mk(1_204, 4_000), mk(1_204, 4_000)], 1_204), 1); // cnt=2 -> rescue
         assert_eq!(run_clip(&[mk(1_200, 4_000)], 1_200), 1); // cnt=1 annotated -> rescue
+    }
+
+    /// A single read keeps its exact `GT-AG` junction; not with an error near it or on the other strand.
+    #[test]
+    fn exact_single_read_junction_is_not_snapped() {
+        for (motif, error, snapped) in [(b"GTAG", 0, 0), (b"GTAG", 1, 1), (b"CTAC", 0, 1)] {
+            let (mut idx, r) = make_chr_idx(vec![(1_000, 1_200), (4_000, 4_200)]);
+            idx.chroms[0].ref_seq[1_204..1_206].copy_from_slice(&motif[..2]);
+            idx.chroms[0].ref_seq[3_998..4_000].copy_from_slice(&motif[2..]);
+            let mut read = [&r[1_000..1_204], &r[4_000..4_200]].concat();
+            read[200..200 + error].fill(b'N');
+            let mut aln = mk(1_204, 4_000);
+            aln.cigar = vec![204 << 4, (2_796 << 4) | 3, 200 << 4];
+            let n = snap_noisy_long_junctions(&idx, &[read][..], &mut [Some(aln)]);
+            assert_eq!(n, snapped);
+        }
     }
 }
