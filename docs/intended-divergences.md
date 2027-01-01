@@ -68,7 +68,11 @@ junctions require exact positions.
 - **Editing rule alone**, `sensitive`, phased `A>G`/`T>C` calls (true / false): HG002 13,557 / 1,949 → 13,520 / 1,317,
   HG001 2,475 / 93 → 2,468 / 54, HG005 6,969 / 739 → 6,960 / 486.
 - **Trade-off:** with the default preset, false calls rise by 1% to 6%, most of them at a depth of 4 to 7 with `hifi`. In a
-  simulation, APOBEC1 `C>U` editing in 3 of 5 `hifi` reads now gets `PASS`.
+  simulation, APOBEC1 `C>U` editing in 3 of 5 `hifi` reads now gets `PASS`. The blood cell lines show no excess: of the
+  new calls at 4 or 5 reads, 97% of `C>T`/`G>A` and 96% of transversions are true (HG002; HG005 98% and 97%). Other
+  tissues were not tested.
+- **Indels, speed and memory:** default indel calls stay the same, except one record each in HG002 and
+  HG005. Run time and peak memory change by less than 0.5% (HG002 Kinnex, HG004 ONT dRNA).
 
 ## v0.29.0
 
