@@ -22,6 +22,13 @@ junctions require exact positions.
 | `FRASER` | `splice-screen` reads the Intron-Jaccard tables from `align` and does not need BAM files. The number of latent factors is chosen with a fixed random seed |
 | `OUTRIDER` | `outrider` tests only genes with a median count of at least 10 and removes samples with very many outliers unless `--panel` is used |
 
+## Unreleased
+
+### Golden gate: a gene with an exact copy on the other strand
+
+- **Affected:** no output. `fixtures/golden/manifest.tsv` gains two rows for a new test, written by the version before the
+  speed changes. All other rows are unchanged.
+
 ## v0.29.0
 
 Measurements and commands are in [the v0.29 audit](../results/v029_audit.md).
