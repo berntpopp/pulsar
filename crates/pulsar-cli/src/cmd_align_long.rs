@@ -373,10 +373,7 @@ fn read_and_align_long(
             let store = || {
                 for r in &chunk {
                     if let Some(w) = spill.as_mut() {
-                        let rec = [r.id.as_bytes(), b"\n", &r.qual, b"\n"];
-                        rec.iter()
-                            .try_for_each(|b| w.write_all(b))
-                            .map_err(spill_err)?;
+                        write_id_qual(w, r).map_err(spill_err)?;
                     }
                     reads.push(&r.seq);
                 }
@@ -399,6 +396,12 @@ fn read_and_align_long(
     let spill = spill.transpose().map_err(|e| spill_err(e.into_error()))?;
     reads.flush(true)?;
     Ok((reads, alns, spill, qc_acc))
+}
+
+/// One record of the spill file that the SAM writer reads back.
+fn write_id_qual(w: &mut impl Write, r: &LongFastqRecord) -> io::Result<()> {
+    let rec = [r.id.as_bytes(), b"\n", &r.qual, b"\n"];
+    rec.iter().try_for_each(|b| w.write_all(b))
 }
 
 static SPILL_SEQ: AtomicU64 = AtomicU64::new(0);
