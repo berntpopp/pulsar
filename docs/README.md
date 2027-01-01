@@ -7,6 +7,7 @@ These pages describe pulsar v0.29.0. For an overview and quick start, see the pr
 | Page | Contents |
 | --- | --- |
 | [Command-line guide](cli-guide.md) | Commands, options, output files, configuration, and exit codes |
+| [Compatibility](compatibility.md) | Files in STAR's formats: what was tested, and known differences |
 | [Known limits](known-limits.md) | Unsupported inputs, error modes, and cohort requirements |
 | [Intended divergences](intended-divergences.md) | Deliberate output changes between releases, and differences from other tools |
 

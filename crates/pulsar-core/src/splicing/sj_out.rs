@@ -62,7 +62,7 @@ pub fn intron_motif_code(ref_seq: &[u8], donor_pos: u32, acceptor_pos: u32) -> u
     }
 }
 
-fn is_annotated_intron(
+pub(crate) fn is_annotated_intron(
     chr: &IndexedChrom,
     donor: u32,
     acceptor: u32,

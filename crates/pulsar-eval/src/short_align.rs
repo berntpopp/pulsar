@@ -52,6 +52,12 @@ pub struct CustomGenomeBenchSpec {
     pub out_fraser: Option<PathBuf>,
     pub out_sj: Option<PathBuf>,
     pub out_counts: Option<PathBuf>,
+    /// Gene counts in the format of STAR's `ReadsPerGene.out.tab`.
+    pub out_star_counts: Option<PathBuf>,
+    /// Summary in the format of STAR's `Log.final.out`.
+    pub out_star_log: Option<PathBuf>,
+    /// `MAPQ` of uniquely mapped reads in SAM and BAM (`--mapq-unique`).
+    pub mapq_unique: Option<u8>,
     /// Emit zero-count genes in `--out-counts` (`--include-zero-genes`, opt-in).
     pub include_zero_genes: bool,
     pub out_bedgraph: Option<PathBuf>,

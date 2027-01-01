@@ -13,7 +13,7 @@ use pulsar_io::path_guard::{Named, check_paths};
 #[path = "align_args_validate.rs"]
 mod validate;
 
-use self::validate::{bai_output, require_inputs, validate_align_opts};
+use self::validate::{bai_output, mapq_unique_arg, require_inputs, validate_align_opts};
 pub(crate) use self::validate::{
     check_cohort_paths, check_run_paths, create_parents, sidecars, validate_run,
 };
@@ -66,6 +66,9 @@ pub(crate) struct AlignOpts {
     pub(crate) out_fraser: Option<PathBuf>,
     pub(crate) out_sj: Option<PathBuf>,
     pub(crate) out_counts: Option<PathBuf>,
+    pub(crate) out_star_counts: Option<PathBuf>,
+    pub(crate) out_star_log: Option<PathBuf>,
+    pub(crate) mapq_unique: Option<u8>,
     pub(crate) out_bedgraph: Option<PathBuf>,
     pub(crate) out_exon_counts: Option<PathBuf>,
     pub(crate) out_ir: Option<PathBuf>,
@@ -138,6 +141,9 @@ impl AlignOpts {
             out_fraser: self.out_fraser.clone(),
             out_sj: self.out_sj.clone(),
             out_counts: self.out_counts.clone(),
+            out_star_counts: self.out_star_counts.clone(),
+            out_star_log: self.out_star_log.clone(),
+            mapq_unique: self.mapq_unique,
             include_zero_genes: self.config.include_zero_genes,
             out_bedgraph: self.out_bedgraph.clone(),
             out_exon_counts: self.out_exon_counts.clone(),
@@ -191,7 +197,7 @@ macro_rules! path_flag {
     };
 }
 
-static PATH_FLAGS: [PathFlag; 18] = [
+static PATH_FLAGS: [PathFlag; 20] = [
     path_flag!(["--gtf", "-g"], gtf, Input, Any, gtf: false),
     path_flag!(["--vcf", "-v"], vcf, Input, Any, gtf: false),
     path_flag!(["--index"], index, Input, Any, gtf: false),
@@ -203,6 +209,8 @@ static PATH_FLAGS: [PathFlag; 18] = [
     path_flag!(["--out-fraser"], out_fraser, Output, Any, gtf: false),
     path_flag!(["--out-sj"], out_sj, Output, Short, gtf: false),
     path_flag!(["--out-counts"], out_counts, Output, Any, gtf: true),
+    path_flag!(["--out-star-counts"], out_star_counts, Output, Short, gtf: true),
+    path_flag!(["--out-star-log"], out_star_log, Output, Short, gtf: false),
     path_flag!(["--out-bedgraph"], out_bedgraph, Output, Short, gtf: false),
     path_flag!(["--out-exon-counts"], out_exon_counts, Output, Short, gtf: true),
     path_flag!(["--out-ir"], out_ir, Output, Short, gtf: true),
@@ -651,6 +659,7 @@ fn apply_one_align_flag(
         "--out" | "-o" => assign_out_by_ext(opts, next_path(args, i, "-o")?)?,
         "--tmp-dir" => set_once(&mut opts.config.tmp_dir, flag, next_path(args, i, flag)?)?,
         "--include-zero-genes" => opts.config.include_zero_genes = true,
+        "--mapq-unique" => opts.mapq_unique = Some(mapq_unique_arg(args, i)?),
         "--write-bai" => opts.write_bai = true,
         "--out-fusions" => _ = apply_path_flag(args, i, opts)?,
         "--fusion-min-reads" => {

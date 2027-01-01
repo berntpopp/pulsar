@@ -317,6 +317,32 @@ pub fn format_sam_header<C: ContigView>(contigs: &[C], program_version: &str) ->
         .replace("\tDS:ga4gh:", "\tAN:ga4gh:")
 }
 
+/// Run options that change every SAM/BAM record.
+#[derive(Debug, Clone, Default)]
+pub struct RecordStyle {
+    /// `RG:Z` of every record.
+    pub rg_id: Option<String>,
+    /// `MAPQ` of uniquely mapped reads (`NH:i:1`) instead of the Phred-scaled one.
+    pub mapq_unique: Option<u8>,
+}
+
+impl RecordStyle {
+    /// For the header line `read_group`.
+    #[must_use]
+    pub fn new(read_group: Option<&str>, mapq_unique: Option<u8>) -> Self {
+        Self {
+            rg_id: read_group.and_then(extract_rg_id),
+            mapq_unique,
+        }
+    }
+
+    pub(crate) fn mapq(&self, m: &MateAlignment) -> u8 {
+        self.mapq_unique
+            .filter(|_| m.nh <= 1)
+            .unwrap_or_else(|| m.mapq())
+    }
+}
+
 /// Append both `R1` and `R2` `GA4GH` `SAM` v1.6 lines for a paired-end [`FastqPair`] to `out`.
 pub fn append_paired_sam_records(
     out: &mut String,
@@ -324,22 +350,22 @@ pub fn append_paired_sam_records(
     mates: (Option<&MateAlignment>, Option<&MateAlignment>),
     chrom_names: &[&str],
 ) {
-    append_paired_sam_records_with_rg(out, pair, mates, chrom_names, None);
+    append_paired_sam_records_with_style(out, pair, mates, chrom_names, &RecordStyle::default());
 }
 
-/// Append `GA4GH` `SAM` v1.6 lines (`R1`+`R2` for paired-end, single record for single-end) with optional `RG:Z:<id>`.
-pub fn append_paired_sam_records_with_rg(
+/// Append `GA4GH` `SAM` v1.6 lines (`R1`+`R2` for paired-end, single record for single-end) in `style`.
+pub fn append_paired_sam_records_with_style(
     out: &mut String,
     p: &FastqPair,
     (m1, m2): (Option<&MateAlignment>, Option<&MateAlignment>),
     chrom_names: &[&str],
-    rg_id: Option<&str>,
+    style: &RecordStyle,
 ) {
     let (s1, s2) = long_mate_seqs(p);
     if p.r2.is_unpaired() && m2.is_none() {
         append_one_mate_sam(
             out,
-            (&p.id, None, rg_id),
+            (&p.id, None, style),
             (&p.r1, s1, &p.q1),
             (m1, None),
             chrom_names,
@@ -348,14 +374,14 @@ pub fn append_paired_sam_records_with_rg(
     }
     append_one_mate_sam(
         out,
-        (&p.id, Some(true), rg_id),
+        (&p.id, Some(true), style),
         (&p.r1, s1, &p.q1),
         (m1, m2),
         chrom_names,
     );
     append_one_mate_sam(
         out,
-        (&p.id, Some(false), rg_id),
+        (&p.id, Some(false), style),
         (&p.r2, s2, &p.q2),
         (m2, m1),
         chrom_names,
@@ -429,12 +455,15 @@ fn push_sam_seq_and_qual(
 
 fn append_one_mate_sam(
     out: &mut String,
-    (qname, mate_role, rg_id): (&str, Option<bool>, Option<&str>),
+    (qname, mate_role, style): (&str, Option<bool>, &RecordStyle),
     (read, raw, qual): (&PackedRead2Bit, Option<&[u8]>, &[u8]),
     (this_mate, other_mate): (Option<&MateAlignment>, Option<&MateAlignment>),
     chrom_names: &[&str],
 ) {
-    let read_len = raw.map_or(usize::from(read.len), <[u8]>::len);
+    let (rg_id, read_len) = (
+        style.rg_id.as_deref(),
+        raw.map_or(usize::from(read.len), <[u8]>::len),
+    );
     let mut flag: u16 = mate_role.map_or(0x0000, |f| if f { 0x0041 } else { 0x0081 });
     let Some(m) = this_mate else {
         let (rname, pos, rnext, pnext) = if let Some(o) = other_mate {
@@ -464,7 +493,7 @@ fn append_one_mate_sam(
         resolve_mate_sam_fields(m, other_mate, mate_role, &mut flag, chrom_names);
     let rname = chrom_names.get(usize::from(m.chrom_id)).map_or("*", |&s| s);
     let pos = m.start_pos() + 1;
-    let (mapq, nh) = (m.mapq(), m.nh.max(1));
+    let (mapq, nh) = (style.mapq(m), m.nh.max(1));
     let _ = write!(out, "{qname}\t{flag}\t{rname}\t{pos}\t{mapq}\t");
     push_mate_cigar(out, m, read_len);
     let _ = write!(out, "\t{rnext}\t{pnext}\t{tlen}\t");

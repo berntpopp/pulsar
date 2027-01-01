@@ -138,6 +138,12 @@ impl PairedStreamState {
         st
     }
 
+    /// The gene models of [`Self::with_gene_quant`].
+    #[must_use]
+    pub fn gene_index(&self) -> Option<&GeneQuantIndex> {
+        self.3.as_ref().map(|(quant, _)| quant)
+    }
+
     /// Enable side-map `max_overhang` tracking and raw `SJ.out.tab` capture (`--out-sj`).
     pub fn enable_overhang_tracking(&mut self) {
         for sh in &mut self.0 {
@@ -415,32 +421,38 @@ fn record_fragment_into_shard(
     shard.observe_raw(chrom_id, hap, &spans[..s_cnt], &juncs[..j_cnt]);
     // `--count-multimappers unique` (#368): an `NH > 1` fragment keeps its splice/ASE evidence and
     // stats but gets no locus, so `--out-counts` (and the mean fragment length) skip it.
-    // One uniquely placed mate of a proper pair fixes the locus of the fragment.
-    let has_many_loci = match *mates {
-        (Some(a), Some(b)) if a.concordant == Some(true) => a.nh > 1 && b.nh > 1,
-        (a, b) => [a, b].into_iter().flatten().any(|m| m.nh > 1),
-    };
-    if cfg.count_unique_only && has_many_loci {
+    if cfg.count_unique_only && has_many_loci(*mates) {
         return None;
     }
-    // `mates` is positional `(read1, read2)`; a lone read 2 of an FR pair has read 1 opposite it.
-    let read1_rc = mates
-        .0
-        .map_or(mates.1.is_some_and(|m2| !m2.is_rc), |m1| m1.is_rc);
     Some(FragmentLocus {
         chrom_id,
         start,
         end,
         edit_distance: best_ed,
         is_spliced: j_cnt > 0,
-        strand: cfg.library_strand.transcript_strand(read1_rc),
+        strand: cfg.library_strand.transcript_strand(read1_is_rc(*mates)),
     })
+}
+
+/// Whether the merged `mates` fit several loci. One uniquely placed mate of a proper pair fixes the
+/// locus of the fragment.
+pub(crate) fn has_many_loci(mates: (Option<&MateAlignment>, Option<&MateAlignment>)) -> bool {
+    match mates {
+        (Some(a), Some(b)) if a.concordant == Some(true) => a.nh > 1 && b.nh > 1,
+        (a, b) => [a, b].into_iter().flatten().any(|m| m.nh > 1),
+    }
+}
+
+/// Whether read 1 aligned reverse-complemented. `mates` is positional `(read1, read2)`; a lone read 2
+/// of an FR pair has read 1 opposite it.
+pub(crate) fn read1_is_rc(mates: (Option<&MateAlignment>, Option<&MateAlignment>)) -> bool {
+    (mates.0).map_or(mates.1.is_some_and(|m2| !m2.is_rc), |m1| m1.is_rc)
 }
 
 /// Select which mate alignments contribute to the inline splice tensor and ASE counts.
 /// Concordant proper pairs merge both `(m1, m2)`; discordant pairs contribute only the lower-edit mate
 /// to prevent chimeric double-counting in `SpliceTensorShard`, while [`align_pair_mates`] returns both for SAM/BAM.
-fn select_mates_to_merge<'a>(
+pub(crate) fn select_mates_to_merge<'a>(
     m1: Option<&'a MateAlignment>,
     m2: Option<&'a MateAlignment>,
     cfg: &AlignConfig,

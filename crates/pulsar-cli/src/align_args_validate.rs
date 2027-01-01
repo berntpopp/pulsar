@@ -10,7 +10,7 @@ use pulsar_io::error::IoError;
 use pulsar_io::partial_file::is_device_path;
 use pulsar_io::path_guard::{Named, check_paths};
 
-use super::{AlignOpts, QUANT_FLAGS, Reads, Role, check_threads, ext_of};
+use super::{AlignOpts, QUANT_FLAGS, Reads, Role, check_threads, ext_of, next_val};
 use crate::CliError;
 use crate::provenance::validate_rg_line;
 
@@ -137,9 +137,24 @@ pub(crate) fn validate_run(opts: &AlignOpts) -> Result<(), String> {
             Some(_) => {}
         }
     }
+    if opts.mapq_unique.is_some() {
+        if opts.is_long() {
+            return Err("--mapq-unique applies to short reads (--pair/--single) only".to_owned());
+        }
+        if opts.out_sam.is_none() && opts.out_bam.is_none() && !opts.outputs().is_empty() {
+            return Err("--mapq-unique requires a SAM or BAM output".to_owned());
+        }
+    }
     validate_long_preset(opts)?;
     validate_tmp_dir(opts.config.tmp_dir.as_deref())?;
     Ok(())
+}
+
+/// `--mapq-unique`: an integer above 3, the highest `MAPQ` of a multi-mapped read.
+pub(super) fn mapq_unique_arg(args: &[String], i: &mut usize) -> Result<u8, String> {
+    let v = next_val(args, i, "--mapq-unique")?;
+    (v.parse().ok().filter(|q| *q > 3))
+        .ok_or_else(|| format!("--mapq-unique must be an integer from 4 to 255, got '{v}'"))
 }
 
 /// Require an explicit long-read `--preset` when `--long` writes `--out-counts` or `--out-fraser`.

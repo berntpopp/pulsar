@@ -90,5 +90,6 @@ pub mod splicing_ae_screen;
 mod splicing_cohort;
 mod splicing_events;
 pub mod splicing_gene;
+pub mod star_files;
 pub mod stats;
 pub use stats::*;
