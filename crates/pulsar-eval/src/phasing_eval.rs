@@ -5,11 +5,19 @@ use std::path::Path;
 use std::time::Instant;
 
 use pulsar_core::aligner::{
-    AlignConfig, FragmentLocus, VariantSplicedIndex, align_long_batch_with_phasing,
+    AlignBatchSummary, AlignConfig, FragmentLocus, VariantSplicedIndex,
+    align_long_batch_with_phasing, align_long_read,
 };
-use pulsar_core::phasing::{AsjClass, NativePhasingReport, PhasingConfig};
-use pulsar_io::fastq::read_long_fastq;
+use pulsar_core::aligner_long_summary::summarize_long_alignments;
+use pulsar_core::config::{PulsarConfig, PulsarPreset};
+use pulsar_core::phasing::{
+    AsjClass, FlatQualBins, NativePhasingReport, PhasingConfig, exonic_spans,
+    phase_long_alignments_store_with_quals,
+};
+use pulsar_core::splice_refine::refine_long_cohort_splicing;
+use pulsar_io::fastq::{LongFastqRecord, read_long_fastq};
 use pulsar_io::vcf::{format_asj_tsv, format_phased_vcf_with_indels};
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -250,6 +258,34 @@ fn summarize_phasing_quality(ph: &NativePhasingReport) -> (u32, usize, f64, usiz
     )
 }
 
+/// Align and phase ONT direct RNA reads as `pulsar align --preset ont-drna` does, with qualities.
+pub(crate) fn align_ont_drna(
+    index: &VariantSplicedIndex,
+    reads: Vec<LongFastqRecord>,
+) -> (AlignBatchSummary, NativePhasingReport) {
+    let cfg = PulsarConfig::from_preset(PulsarPreset::OntDrna);
+    let pcfg = cfg.phasing.to_phasing_config_for_preset(&cfg.preset);
+    let (seqs, quals): (Vec<_>, Vec<_>) = reads.into_iter().map(|r| (r.seq, r.qual)).unzip();
+    let mut offsets = vec![0u64];
+    offsets.extend(seqs.iter().scan(0u64, |end, s| {
+        *end += s.len() as u64;
+        Some(*end)
+    }));
+    let mut bins = FlatQualBins::new(&offsets);
+    for (i, q) in quals.iter().enumerate() {
+        bins.set_read_qual(i, q);
+    }
+    let align = |s: &Vec<u8>| align_long_read(index, s, &cfg.align);
+    let mut alns: Vec<_> = seqs.par_iter().map(align).collect();
+    let refine_report = refine_long_cohort_splicing(index, &seqs, &mut alns, &cfg.align);
+    let reads = seqs.as_slice();
+    let mut ph =
+        phase_long_alignments_store_with_quals(index, reads, &mut alns, Some(&bins), &pcfg);
+    (ph.refine_report, ph.exonic_spans) = (refine_report, exonic_spans(&alns));
+    let summary = summarize_long_alignments(index, &alns, &cfg.align, PulsarPreset::OntDrna);
+    (summary, ph)
+}
+
 fn eval_h8_cohort(
     repo_root: &Path,
     index: &VariantSplicedIndex,
@@ -488,6 +524,34 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pulsar_core::aligner::IndexContig;
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    /// Five reads carry a homozygous `A>C`: too few for the cDNA rules, enough for the direct RNA
+    /// rules if the base qualities are good (`results/H9A_dRNA_preset.md`).
+    #[test]
+    fn h9a_reads_are_called_with_the_ont_drna_preset_and_their_qualities() {
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        let mut genome: Vec<u8> = (0..8_000).map(|_| b"ACGT"[rng.gen_range(0..4)]).collect();
+        genome[3_395..3_406].copy_from_slice(b"GTCATACTGCA");
+        let contig = IndexContig {
+            name: "chr1".to_owned(),
+            seq: genome.clone(),
+        };
+        let index = VariantSplicedIndex::try_build(&[contig], &[], &[]).expect("index");
+        genome[3_400] = b'C';
+        let calls = |qual: u8| {
+            let read = |i: usize| LongFastqRecord {
+                id: format!("r{i}"),
+                seq: genome[3_000..3_800].to_vec(),
+                qual: vec![qual; 800],
+            };
+            let (_, ph) = align_ont_drna(&index, (0..5).map(read).collect());
+            ph.variants.iter().map(|v| v.pos_0b).collect::<Vec<_>>()
+        };
+        assert_eq!((calls(b'I'), calls(b'&')), (vec![3_400], Vec::new()));
+    }
 
     #[test]
     fn h8_gate_rejects_low_linkage_high_mec_uncalibrated_asj_or_failed_whatshap() {
