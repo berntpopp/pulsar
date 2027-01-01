@@ -99,8 +99,9 @@ pub(super) fn group_cohort_paralogs_with_frac(
     }
 
     if !remap.is_empty() {
+        let absorbed = absorbed_sites(&remap);
         for rows in cohort.iter_mut() {
-            pool_sample_rows(rows, &remap);
+            pool_sample_rows(rows, &remap, &absorbed);
         }
     }
 
@@ -192,27 +193,35 @@ impl GroupAcc {
     }
 }
 
+/// Donor and acceptor sites of pooled copies -> those of the reported copy. For the whole cohort: a
+/// sample without reads on a pooled copy still needs its sites for the other junctions there.
+fn absorbed_sites(
+    remap: &BTreeMap<PackedJunctionKey, PackedJunctionKey>,
+) -> (SiteAbsorb, SiteAbsorb) {
+    let (mut donors, mut acceptors) = (SiteAbsorb::new(), SiteAbsorb::new());
+    for (k, canon) in remap {
+        let (chrom, to) = (k.chrom_id(), canon.chrom_id());
+        if (chrom, k.donor_pos()) != (to, canon.donor_pos()) {
+            donors.insert((chrom, k.donor_pos()), (to, canon.donor_pos()));
+        }
+        if (chrom, k.acceptor_pos()) != (to, canon.acceptor_pos()) {
+            acceptors.insert((chrom, k.acceptor_pos()), (to, canon.acceptor_pos()));
+        }
+    }
+    (donors, acceptors)
+}
+
 fn pool_sample_rows(
     rows: &mut Vec<Fraser2JaccardRow>,
     remap: &BTreeMap<PackedJunctionKey, PackedJunctionKey>,
+    (absorbed_d, absorbed_a): &(SiteAbsorb, SiteAbsorb),
 ) {
     let mut pooled = BTreeMap::<PackedJunctionKey, GroupAcc>::new();
-    let (mut absorbed_d, mut absorbed_a) = (SiteAbsorb::new(), SiteAbsorb::new());
     let mut out = Vec::with_capacity(rows.len());
 
     for r in rows.drain(..) {
         if let Some(&canon) = remap.get(&r.key) {
             pooled.entry(canon).or_insert_with(GroupAcc::new).add(&r);
-            let d_site = (r.key.chrom_id(), r.key.donor_pos());
-            let a_site = (r.key.chrom_id(), r.key.acceptor_pos());
-            let canon_d = (canon.chrom_id(), canon.donor_pos());
-            let canon_a = (canon.chrom_id(), canon.acceptor_pos());
-            if d_site != canon_d {
-                absorbed_d.insert(d_site, canon_d);
-            }
-            if a_site != canon_a {
-                absorbed_a.insert(a_site, canon_a);
-            }
         } else {
             out.push(r);
         }
@@ -221,7 +230,7 @@ fn pool_sample_rows(
         out.push(acc.into_row(canon));
     }
     out.sort_unstable_by_key(|r| r.key);
-    recompute_site_sums_and_jaccard(&mut out, &absorbed_d, &absorbed_a);
+    recompute_site_sums_and_jaccard(&mut out, absorbed_d, absorbed_a);
     *rows = out;
 }
 
@@ -436,6 +445,28 @@ mod tests {
             "unpooled sibling Jaccard must not inflate to ~1.0: {}",
             rs.jaccard
         );
+    }
+
+    /// Without this, one sample with no read on the pooled junction of copy 2 had J = 1 for its
+    /// other junction there and J = 0.17 in the rest of the cohort: a false event.
+    #[test]
+    fn a_sample_without_reads_on_a_pooled_copy_keeps_the_same_denominator() {
+        let (copy1, copy2) = (key(0, 1_000, 2_000), key(0, 51_000, 52_000));
+        let sibling = key(0, 51_000, 52_500);
+        let explicit = BTreeMap::from([(copy1, String::from("G")), (copy2, String::from("G"))]);
+        let mut cohort = vec![
+            vec![
+                row(copy1, 197, 190, 0, 0),
+                row(copy2, 3, 0, 0, 0),
+                row(sibling, 40, 0, 0, 0),
+            ],
+            vec![row(copy1, 200, 190, 0, 0), row(sibling, 40, 0, 0, 0)],
+        ];
+        let _ = group_cohort_paralogs(&mut cohort, &explicit);
+        for rows in &cohort {
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|r| r.donor_split_sum == 240), "{rows:?}");
+        }
     }
 
     #[test]

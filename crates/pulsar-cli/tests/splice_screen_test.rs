@@ -341,6 +341,30 @@ fn run_screen(args: &[String]) -> (bool, String) {
 }
 
 #[test]
+fn cli_splice_screen_warns_about_tables_of_an_older_version() {
+    let tmp = std::env::temp_dir().join(format!("pulsar_ss_old_{}", std::process::id()));
+    let _ = fs::create_dir_all(&tmp);
+    let mut args = ["--null", "loo-bb", "-o"].map(String::from).to_vec();
+    args.push(tmp.join("o.tsv").display().to_string());
+    args.extend(write_fraser_cohort(&tmp, 30));
+    let warned = |args: &[String]| {
+        let (ok, err) = run_screen(args);
+        assert!(ok, "{err}");
+        err.contains("29 of 30 tables have no column 'paralog_group'")
+    };
+    assert!(!warned(&args), "all tables are old");
+    let new = tmp.join("S000.fraser.tsv");
+    let text = fs::read_to_string(&new).unwrap_or_default();
+    let rows: Vec<String> = text.lines().map(|l| format!("{l}\t.\n")).collect();
+    let _ = fs::write(
+        &new,
+        rows.concat().replacen("\t.\n", "\tparalog_group\n", 1),
+    );
+    assert!(warned(&args), "one table is new");
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
 fn cli_splice_screen_default_picks_latent_q_automatically() {
     let tmp = std::env::temp_dir().join(format!("pulsar_splice_autoq_{}", std::process::id()));
     let _ = fs::create_dir_all(&tmp);

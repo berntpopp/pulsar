@@ -165,6 +165,7 @@ For long reads, TPM equals CPM, because one read is one molecule.
 **`--out-fraser`** lists split and unsplit reads per junction and the Intron-Jaccard index. `n_split_ambiguous` is the part
 of `n_split` from reads that fit two places equally well. If the two are close, the counts mix a gene with a near-identical
 copy, such as *SMN1* and *SMN2*, and a loss looks smaller than it is. Only the copy that receives these reads is marked.
+`paralog_group` is the same for the junctions of such copies; `splice-screen` uses it to pool them for the whole cohort.
 
 **`--out-sj`** has the nine columns of STAR's `SJ.out.tab` and can be used with `STAR --sjdbFileChrStartEnd` and IGV.
 Counts are per fragment, not per read. Junctions need an overhang of 5 bp, and non-canonical junctions need 3 fragments.
@@ -232,7 +233,7 @@ Samples without reads or with other contig names (`1` instead of `chr1`) are rep
 | `--min-delta-jaccard <f>` | Minimum change in usage (default: 0.1) |
 | `--min-coverage <n>` | Minimum denominator (default: 10) |
 | `--min-samples <n>` | Minimum cohort size (default: 25) |
-| `--paralog-ambig-frac <f>` | Share of ambiguous reads used to detect pooled gene copies (default: 0.5) |
+| `--paralog-ambig-frac <f>` | Share of ambiguous reads in the cohort from which gene copies are pooled (default: 0.5) |
 | `--null <bb-ae\|loo-bb>` | Statistical model (default: `bb-ae`) |
 | `--latent-q <n>` | Number of latent factors (default: chosen automatically); `bb-ae` only |
 | `--fdr-method <by\|bh>` | Benjamini–Yekutieli (default) or Benjamini–Hochberg; `bb-ae` only |

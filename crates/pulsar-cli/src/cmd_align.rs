@@ -364,7 +364,8 @@ mod tests {
         execute_align(&opts).map_err(io::Error::other)?;
         assert!(fs::read_to_string(&out_vcf)?.contains("\tFORMAT\tPROBAND_1\n"));
         assert!(
-            fs::read_to_string(&out_fraser)?.contains("\tu_donor\tu_acceptor\tn_split_ambiguous\n")
+            fs::read_to_string(&out_fraser)?
+                .contains("\tu_donor\tu_acceptor\tn_split_ambiguous\tparalog_group\n")
         );
         let _ = fs::remove_dir_all(&dir);
         Ok(())

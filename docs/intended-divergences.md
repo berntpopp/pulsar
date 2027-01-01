@@ -58,6 +58,19 @@ junctions require exact positions.
   golden manifest only gains the three `sr_star` rows.
 - **Reason:** MultiQC and scripts for STAR look for `ReadsPerGene.out.tab`, `Log.final.out` and `MAPQ` 255. See
   [compatibility](compatibility.md).
+### Near-identical genes: pooled for the cohort, not for the sample
+
+- **Affected:** `--out-fraser` (short and long reads), `splice-screen`, and allele counts in `--out-counts` of long reads.
+- **Reason:** `align` pooled the copies of a junction if at least half of its reads fit both. Near that limit, the junction
+  was at *HYDIN* in one sample and at *HYDIN2* in the next, which looks like a splicing event. `align` now writes both
+  copies and a common label in the new last column `paralog_group` (before `protocol` for long reads). `splice-screen`
+  pools them once, with the reads of the whole cohort.
+- **Effect** on 30 simulated samples: junctions that switch between copies 20 → 0, false *HYDIN* hits with `p < 1e-4`
+  2 → 0 samples. The planted events stayed. On 500,000 HG002 Kinnex reads, the allele counts of three genes no longer
+  include reads of a copy.
+- **Trade-off:** in a single table, the reads of a gene and its copy are no longer added up. Tables of older versions still
+  work, but are pooled per sample. Do not mix them with new ones, which can cause false events (`splice-screen` warns):
+  run `align` again for the whole cohort.
 
 ## v0.29.0
 

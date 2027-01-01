@@ -308,7 +308,7 @@ mod tests {
             ir_row[17].parse().unwrap(),
         );
         assert_eq!((n_split, u_d, u_a), (0, 35, 35));
-        assert_eq!(ir_row[19], "ont-drna");
+        assert_eq!(ir_row[20], "ont-drna");
         let qc_val: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(qc_p)?).map_err(io::Error::other)?;
         assert_eq!(qc_val["protocol"], "ont-drna");

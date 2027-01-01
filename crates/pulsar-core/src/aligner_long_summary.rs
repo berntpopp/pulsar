@@ -4,7 +4,7 @@
 //! - Counts one primary alignment per read, never supplementaries (`0x800`) or secondaries.
 //! - Honors `num_hits > 1` under `AlignConfig::count_unique_only`.
 //! - Reuses `GeneQuantIndex::lookup_blocks_gene` and the shared SR zero-split intron path
-//!   (`annotated_intron_keys` -> `compute_fraser2_jaccard_with_keys` -> `pool_paralog_rows`).
+//!   (`annotated_intron_keys` -> `compute_fraser2_jaccard_with_keys`).
 
 use std::borrow::Cow;
 
@@ -16,7 +16,6 @@ use crate::aligner_exec::{
 };
 use crate::aligner_long::LongReadAlignment;
 use crate::config::{LibraryStrand, PulsarPreset};
-use crate::junction_learn::pool_paralog_rows;
 use crate::quant::{AssignedLocus, GeneFragmentCounts, GeneQuantIndex, GeneQuantRecord};
 use crate::splicing::{
     AlignedSpan, HaplotypeTag, SpliceStrand, SpliceTensorConfig, SpliceTensorShard,
@@ -107,10 +106,7 @@ pub fn summarize_long_with_gene_quant(
     let (jaccard_rows, outrigger_events) = rayon::join(
         || {
             let keys = annotated_intron_keys(index, &tensor);
-            let mut rows =
-                compute_fraser2_jaccard_with_keys(&tensor, cfg.jaccard_pseudocount, &keys, 1);
-            pool_paralog_rows(&index.chroms, &mut rows, cfg.jaccard_pseudocount);
-            rows
+            compute_fraser2_jaccard_with_keys(&tensor, cfg.jaccard_pseudocount, &keys, 1)
         },
         || extract_outrigger_se_mxe(&tensor, 5_000),
     );
