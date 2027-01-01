@@ -272,9 +272,7 @@ pub(crate) fn align_ont_drna(
         Some(*end)
     }));
     let mut bins = FlatQualBins::new(&offsets);
-    for (i, q) in quals.iter().enumerate() {
-        bins.set_read_qual(i, q);
-    }
+    bins.set_read_quals(0, &quals);
     let align = |s: &Vec<u8>| align_long_read(index, s, &cfg.align);
     let mut alns: Vec<_> = seqs.par_iter().map(align).collect();
     let refine_report = refine_long_cohort_splicing(index, &seqs, &mut alns, &cfg.align);
