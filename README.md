@@ -3,7 +3,7 @@
 <p align="center">
   <a href="https://github.com/berntpopp/pulsar/actions/workflows/ci.yml"><img src="https://github.com/berntpopp/pulsar/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
-  <a href="https://github.com/berntpopp/pulsar/releases/tag/v0.29.0"><img src="https://img.shields.io/badge/version-v0.29.0-informational" alt="Version v0.29.0"></a>
+  <a href="https://github.com/berntpopp/pulsar/releases/tag/v0.30.0"><img src="https://img.shields.io/badge/version-v0.30.0-informational" alt="Version v0.30.0"></a>
   <a href="#license-and-disclaimer"><img src="https://img.shields.io/badge/use-research%20only-lightgrey" alt="Research use only"></a>
 </p>
 
@@ -28,7 +28,7 @@ commands then use those tables to find splicing and expression outliers.
 <!-- BENCHMARKS:START -->
 <!-- Generated from docs/benchmarks/benchmarks.toml by scripts/render_readme_benchmarks.py -->
 
-Measured on GIAB HG002 and, for ONT direct RNA, HG004 (v0.28.0, 16 threads on Intel Xeon Cascade Lake nodes). Per-benchmark run details and release provenance are in the [benchmark report](docs/benchmarks/current-release.md). Only the ONT SNP row was repeated for v0.29.0; its changes are measured in the [v0.29 audit](results/v029_audit.md).
+Measured on GIAB HG002 and, for ONT direct RNA, HG004 (v0.28.0, 16 threads on Intel Xeon Cascade Lake nodes). Per-benchmark run details and release provenance are in the [benchmark report](docs/benchmarks/current-release.md). Only the ONT SNP row was repeated for v0.29.0. The changes since v0.28.0 are measured in the [v0.29 audit](results/v029_audit.md) and the [v0.30 validation](results/v030_release_validation.md).
 
 ### Speed and memory
 
@@ -72,7 +72,7 @@ Long-read simulated scores (no comparator): splice-junction F1 `0.818` (ONT dire
 
 **Prebuilt binaries.** The [Releases](https://github.com/berntpopp/pulsar/releases) page has Linux builds for
 x86-64 (`generic`, `avx2`, `avx512`) and aarch64. If you are unsure which x86-64 build to use, take `generic`.
-Releases after v0.29.0 need glibc 2.28 or newer (RHEL/Rocky 8, Debian 10, Ubuntu 20.04). v0.29.0 needs glibc 2.39
+Releases from v0.30.0 on need glibc 2.28 or newer (RHEL/Rocky 8, Debian 10, Ubuntu 20.04). v0.29.0 needs glibc 2.39
 on aarch64 and 2.34 on x86-64, where it prints a harmless `weak version` notice below 2.39.
 
 **From source.** Requires Rust 1.99.1, which [rustup](https://rustup.rs/) installs from `rust-toolchain.toml`.

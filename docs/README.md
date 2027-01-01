@@ -1,6 +1,6 @@
 # Documentation
 
-These pages describe pulsar v0.29.0. For an overview and quick start, see the project [README](../README.md).
+These pages describe pulsar v0.30.0. For an overview and quick start, see the project [README](../README.md).
 
 ## User guide
 

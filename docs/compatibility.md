@@ -12,7 +12,7 @@ error. Use [`--out-fusions`](cli-guide.md#fusions) instead.
 
 ## What was tested
 
-The unreleased version after v0.29.0 and STAR 2.7.11b, on the same reads with GRCh38 and GENCODE 46:
+v0.30.0 and STAR 2.7.11b, on the same reads with GRCh38 and GENCODE 46:
 
 - **HG002:** 1 million pairs of 2×150 bp, unstranded
 - **Geuvadis:** HG00096, HG00236 and HG00382 (ERR188040, ERR188036, ERR188115), 200,000 pairs of 2×75 bp each, unstranded

@@ -2,7 +2,7 @@
 
 [← Documentation index](README.md)
 
-This guide describes pulsar v0.29.0 and the unreleased changes on `main`. For installation and first examples, see the [README](../README.md).
+This guide describes pulsar v0.30.0. For installation and first examples, see the [README](../README.md).
 
 - [`pulsar index`](#pulsar-index)
 - [`pulsar align`](#pulsar-align)
@@ -364,7 +364,7 @@ pulsar refuses:
 reports 0 fusions. It also missed the BCR::ABL1 fusion in its own test reads, which `--out-fusions` finds. Use
 [`--out-fusions`](#fusions), or align with STAR for these tools.
 
-The table shows what was run with the files of v0.29.0 (MultiQC and the `MAPQ` filter: the version after it): one unstranded human sample (HG002, 1 million pairs, GRCh38, GENCODE
+The table shows what was run with the files of v0.29.0 (MultiQC and the `MAPQ` filter: v0.30.0): one unstranded human sample (HG002, 1 million pairs, GRCh38, GENCODE
 46; 100,000 Kinnex reads for IsoQuant). "Works" means that the tool reads the file and gives a result. Counts and alignments
 still [differ from those of STAR](intended-divergences.md#differences-from-other-tools).
 
