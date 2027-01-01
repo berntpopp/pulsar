@@ -2,6 +2,10 @@
 
 All notable releases of `pulsar` are summarized here. For detailed output-changing diffs and biological rationale, see [`docs/intended-divergences.md`](docs/intended-divergences.md).
 
+## [Unreleased]
+
+- **Downloads:** releases no longer include an `avx512` build. On Cascade Lake, the `avx512` build of v0.29.0 was `6-7%` slower than `generic`; newer CPUs were not measured. Use `avx2` or `generic`.
+
 ## [0.30.0] — 2027-01-01
 
 - **Overall** ([`results/v030_release_validation.md`](results/v030_release_validation.md)): wall time on full HG002 data against v0.29.0 `-20%` to `-23%` (Illumina, 107M pairs), `-39%` (Kinnex, 5M reads) and `-39%` (ONT direct RNA, 7M reads), all changes below included. SNV F1 is higher on all eight data sets and at every depth.
