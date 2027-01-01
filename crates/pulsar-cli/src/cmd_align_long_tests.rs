@@ -27,6 +27,31 @@ fn long_sam_is_published_only_when_complete() -> io::Result<()> {
     fs::remove_file(&out)
 }
 
+#[test]
+fn spill_batches_come_in_input_order_and_a_truncated_spill_fails() -> io::Result<()> {
+    let n = 2 * LONG_SAM_BATCH + 3;
+    let dir = std::env::temp_dir().join(format!("pulsar-spill-batch-{}", std::process::id()));
+    let mut w = open_id_qual_spill(&dir, None)?;
+    for i in 0..n {
+        write!(w, "r{i}\n{}\n", "I".repeat(i % 5))?;
+    }
+    let mut spill = w.into_inner().map(RetryIo::into_inner)?;
+    let mut seen = 0;
+    for_each_spill_batch(&mut spill, n, |base, batch| {
+        assert_eq!(base, seen);
+        for (id, qual) in batch {
+            assert_eq!(*id, format!("r{seen}").into_bytes());
+            assert_eq!(qual.len(), seen % 5);
+            seen += 1;
+        }
+        Ok(())
+    })?;
+    assert_eq!(seen, n);
+    for_each_spill_batch(&mut spill, 0, |_, _| Err(io::Error::other("no batch")))?;
+    assert!(for_each_spill_batch(&mut spill, n + 1, |_, _| Ok(())).is_err());
+    Ok(())
+}
+
 /// IO-14: an unmapped read without bases has `*` in both SEQ and QUAL.
 #[test]
 fn empty_long_read_has_a_placeholder_sequence() -> io::Result<()> {
