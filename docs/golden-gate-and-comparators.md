@@ -27,8 +27,7 @@ fails if:
 Inputs are small simulated reads in `fixtures/golden/` (under 150 KiB) and data that `scripts/golden_data.py`
 generates during the run. The gate detects changes; it does not measure accuracy.
 
-The release workflow runs the gate on every binary it publishes. If the runner's CPU does not support AVX-512, the
-`avx512` binary is published untested and the workflow prints a warning.
+The release workflow runs the gate on every binary it publishes.
 
 ### Declaring an output change
 

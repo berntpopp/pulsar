@@ -56,10 +56,6 @@ jobs:
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             rustflags: "-C target-cpu=x86-64-v3 -C llvm-args=-x86-branches-within-32B-boundaries"
-          - label: linux-x86_64-avx512
-            os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            rustflags: "-C target-cpu=x86-64-v4 -C llvm-args=-x86-branches-within-32B-boundaries"
           - label: linux-aarch64-generic
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
@@ -90,19 +86,9 @@ jobs:
           newest="$(readelf -V "target/$TARGET/release/pulsar" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)"
           echo "newest glibc version needed: $newest"
           [[ "$(printf '%s\n' "$newest" GLIBC_2.28 | sort -V | tail -1)" == GLIBC_2.28 ]]
-      # The gate runs the binary that is packaged below. Only the AVX-512 binary may be left untested,
-      # visibly, when the runner's CPU cannot execute it.
+      # The gate runs the binary that is packaged below.
       - name: Tier-0 golden gate on this binary
-        run: |
-          if [[ "${{ matrix.label }}" == *avx512 ]]; then
-            for f in avx512f avx512bw avx512cd avx512dq avx512vl; do
-              grep -qw "$f" /proc/cpuinfo || {
-                echo "::warning::${{ matrix.label }} is NOT tested: this runner's CPU has no $f"
-                exit 0
-              }
-            done
-          fi
-          ./scripts/golden_gate.sh --bin "target/${{ matrix.target }}/release/pulsar"
+        run: ./scripts/golden_gate.sh --bin "target/${{ matrix.target }}/release/pulsar"
       - name: Package tarball
         run: |
           tag="${GITHUB_REF_NAME//\//-}"
