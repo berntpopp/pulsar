@@ -360,6 +360,9 @@ pub fn run_whatshap_compare(
 }
 
 const MIN_H9A_PRECISION_FLOOR_TP: usize = 500;
+/// SNV precision (%) of `minimap2 + bcftools` at `DP >= 4` on the three 25,000-read files of `H9A`, which pulsar must beat.
+/// Measure it again if these files change (`results/H9A_dRNA_preset.md`).
+const H9A_BCFTOOLS_PRECISION_PCT: f64 = 42.62;
 /// Fewer phased pairs cannot show a switch error rate, so they cannot pass the gate.
 const MIN_H9A_ASSESSED_PAIRS: usize = 10;
 
@@ -367,6 +370,20 @@ const fn phasing_gate(wh: &WhatshapCompareMetrics) -> bool {
     wh.all_assessed_pairs >= MIN_H9A_ASSESSED_PAIRS
         && wh.switch_error_rate <= 0.05
         && wh.blockwise_hamming_rate <= 0.05
+}
+
+/// SNV part of the gate. `is_subsample`: the 3 x 25,000 reads that `bcftools` was measured on.
+fn snp_gate(snp: &GiabVariantMetrics, is_subsample: bool) -> bool {
+    let (min_tp, precise) = if is_subsample {
+        let truth = snp.tp + snp.fn_count;
+        (
+            (truth >> 5).max(15),
+            snp.precision_pct > H9A_BCFTOOLS_PRECISION_PCT,
+        )
+    } else {
+        (MIN_H9A_PRECISION_FLOOR_TP, snp.precision_pct >= 80.0)
+    };
+    snp.f1_pct >= 85.0 || (precise && snp.tp >= min_tp && snp.recall_pct >= 3.0)
 }
 
 type OraclePair<'a> = (
@@ -395,12 +412,7 @@ pub fn evaluate_against_giab_truth(
     );
     let (snp_f1, expressed_truth) = (snp.f1_pct / 100.0, snp.tp + snp.fn_count);
     let is_subsample = ont_total_reads <= 100_000 && expressed_truth < 1_000;
-    let min_tp =
-        [MIN_H9A_PRECISION_FLOOR_TP, (expressed_truth >> 5).max(15)][usize::from(is_subsample)];
-    let gate_passed = verified
-        && (snp_f1 >= 0.85
-            || (snp.precision_pct >= 80.0 && snp.tp >= min_tp && snp.recall_pct >= 3.0))
-        && phasing_gate(&wh);
+    let gate_passed = verified && snp_gate(&snp, is_subsample) && phasing_gate(&wh);
     let called_germline_snps = [ph.germline_het_count, snp.tp + snp.fp][usize::from(verified)];
     // Dense MNPs (`delta_len == 0`) are not written to the VCF, so they are not called indels.
     let vcf_ind = ph.indels.iter().filter(|d| d.delta_len != 0).count();
@@ -582,6 +594,20 @@ HG002\tchr22\ttruth\tquery\tt.vcf\tq.vcf\t42\t850\t800\t12\t0.0150\t8/2\t0.0125\
         assert!(gate(13));
         assert!(!gate(9));
         assert!(!gate(0));
+    }
+
+    #[test]
+    fn h9a_subsample_must_beat_bcftools_precision() {
+        let snp = |precision_pct| GiabVariantMetrics {
+            tp: 128,
+            fn_count: 513,
+            precision_pct,
+            recall_pct: 20.0,
+            ..GiabVariantMetrics::default()
+        };
+        assert!(snp_gate(&snp(43.0), true));
+        assert!(!snp_gate(&snp(42.0), true));
+        assert!(!snp_gate(&snp(83.0), false), "a full data set needs 500 TP");
     }
 
     #[test]
