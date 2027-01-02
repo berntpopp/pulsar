@@ -2,7 +2,7 @@
 
 [← Documentation index](README.md)
 
-This page describes what pulsar v0.30.0 does not support and where its results need care. Unless stated otherwise,
+This page describes what pulsar v0.30.1 does not support and where its results need care. Unless stated otherwise,
 error rates come from simulated data.
 
 ## The most important limits

@@ -14,8 +14,8 @@ authors:
 repository-code: "https://github.com/berntpopp/pulsar"
 url: "https://github.com/berntpopp/pulsar"
 license: MIT
-version: 0.30.0
-date-released: "2027-01-01"
+version: 0.30.1
+date-released: "2027-01-02"
 keywords:
   - rna-seq
   - splice-alignment

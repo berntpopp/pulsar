@@ -3,7 +3,7 @@
 <p align="center">
   <a href="https://github.com/berntpopp/pulsar/actions/workflows/ci.yml"><img src="https://github.com/berntpopp/pulsar/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
-  <a href="https://github.com/berntpopp/pulsar/releases/tag/v0.30.0"><img src="https://img.shields.io/badge/version-v0.30.0-informational" alt="Version v0.30.0"></a>
+  <a href="https://github.com/berntpopp/pulsar/releases/tag/v0.30.1"><img src="https://img.shields.io/badge/version-v0.30.1-informational" alt="Version v0.30.1"></a>
   <a href="#license-and-disclaimer"><img src="https://img.shields.io/badge/use-research%20only-lightgrey" alt="Research use only"></a>
 </p>
 

@@ -2,9 +2,12 @@
 
 All notable releases of `pulsar` are summarized here. For detailed output-changing diffs and biological rationale, see [`docs/intended-divergences.md`](docs/intended-divergences.md).
 
-## [Unreleased]
+## [0.30.1] — 2027-01-02
+
+The output of pulsar does not change. Results from v0.30.0 stay valid and can be used together with new ones.
 
 - **Downloads:** releases no longer include an `avx512` build. On Cascade Lake, the `avx512` build of v0.29.0 was `6-7%` slower than `generic`; newer CPUs were not measured. Use `avx2` or `generic`.
+- **Benchmark:** the SNV precision limit of `smoke h9` (`H9A`, ONT direct RNA) was tuned on its own test reads. It is now the precision of `minimap2 + bcftools` on the same reads, and `scripts/cluster/h9a_hg001_gate.py` checks independent HG001 reads before each release. See [`results/H9A_dRNA_preset.md`](results/H9A_dRNA_preset.md#the-gate).
 
 ## [0.30.0] — 2027-01-01
 
