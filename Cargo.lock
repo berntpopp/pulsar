@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "pulsar-cli"
-version = "0.30.0"
+version = "0.30.1"
 dependencies = [
  "flate2",
  "pulsar-core",
@@ -189,7 +189,7 @@ dependencies = [
 
 [[package]]
 name = "pulsar-core"
-version = "0.30.0"
+version = "0.30.1"
 dependencies = [
  "libm",
  "rand",
@@ -203,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "pulsar-eval"
-version = "0.30.0"
+version = "0.30.1"
 dependencies = [
  "pulsar-core",
  "pulsar-io",
@@ -217,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "pulsar-io"
-version = "0.30.0"
+version = "0.30.1"
 dependencies = [
  "flate2",
  "libc",

@@ -2,7 +2,7 @@
 
 [← Documentation index](README.md)
 
-This guide describes pulsar v0.30.0. For installation and first examples, see the [README](../README.md).
+This guide describes pulsar v0.30.1. For installation and first examples, see the [README](../README.md).
 
 - [`pulsar index`](#pulsar-index)
 - [`pulsar align`](#pulsar-align)
